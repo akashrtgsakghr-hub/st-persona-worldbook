@@ -1,0 +1,13 @@
+{
+  "display_name": "人设世界书方案管理 (Persona Worldbook)",
+  "loading_order": 50,
+  "js": "index.js",
+  "css": "style.css",
+  "author": "sylvaine",
+  "version": "2.0.0",
+  "auto_update": true,
+  "hooks": {
+    "disable": "onExtensionDisable",
+    "clean": "onExtensionClean"
+  }
+}
