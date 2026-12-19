@@ -1211,6 +1211,10 @@ function renderModal() {
         backdrop.id = MODAL_BACKDROP_ID;
         backdrop.className = 'pwb-modal-backdrop';
         document.body.appendChild(backdrop);
+        // 阻止点击/按下事件冒泡到酒馆顶层抽屉的“点外部关闭”监听，防止操作弹窗时误关底下的「砚台 · 人设馆」
+        ['pointerdown', 'mousedown', 'touchstart'].forEach(evtType => {
+            backdrop.addEventListener(evtType, e => e.stopPropagation());
+        });
         backdrop.addEventListener('click', onModalClick);
         backdrop.addEventListener('change', onModalChange);
         backdrop.addEventListener('input', onModalInput);
@@ -2034,6 +2038,7 @@ async function importEntriesFromNativeWorldBook() {
 }
 
 async function onModalClick(e) {
+    e.stopPropagation();
     if (e.target.id === MODAL_BACKDROP_ID) {
         closeModal();
         return;
@@ -2780,10 +2785,13 @@ function initExtension() {
 
     keydownHandler = e => {
         if (e.key === 'Escape' && modalState.open) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
             closeModal();
         }
     };
-    document.addEventListener('keydown', keydownHandler);
+    document.addEventListener('keydown', keydownHandler, true);
 
     console.log('[PersonaWB] 人设世界书方案管理扩展 v2.0.0 已加载');
 }
@@ -2816,7 +2824,7 @@ export function onExtensionDisable() {
             docChangeHandler = null;
         }
         if (keydownHandler) {
-            document.removeEventListener('keydown', keydownHandler);
+            document.removeEventListener('keydown', keydownHandler, true);
             keydownHandler = null;
         }
         document.getElementById(INLINE_PANEL_ID)?.remove();
