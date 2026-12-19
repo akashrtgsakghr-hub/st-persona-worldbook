@@ -1,20 +1,19 @@
 /**
- * 人设世界书方案管理 (Persona Worldbook Manager) v2.0.0
+ * 人设世界书方案管理 (Persona Worldbook Manager) v3.0.0
  * SillyTavern 原生第三方扩展
  *
- * 核心能力：
- * - 在原生 User 人设（笑脸）界面 + 底栏魔法棒（#extensionsMenu）直接管理并一键整套切换人设方案
- * - 三层解耦：常驻词条库 (baseProfiles) + 世界书条目集 (loreBundles) + 组合方案 (presets)
- * - 整套切换与防串台隔离：切方案时同步写入常驻描述 + 覆写专属原生世界书 PersonaWB_<角色名>，
- *   优先绑定 SillyTavern 原生人设世界书槽位（旧版平滑回退全局槽位），并附带发送前二次拦截
- * - 特殊 / 可选条目手动开关：条目可标记为「特殊」，在方案页与内嵌面板中一键手动启停，随方案独立记忆
- * - 支持从酒馆现有世界书一键导入条目、多选批量删除（引用保护）、JSON 备份导入导出、/pwb 快捷指令
- * - 深度适配 SillyTavern 伴侣 (st-mate)：严格遵守 THEME-COMPAT.md 防冲突规范，不碰聊天世界书与砚台记忆书
+ * 设计理念（极简一步到位）：
+ * - 方案严格跟着当前选中的 User 人设走：切到哪个 User，就管理并联动哪个 User 自己的方案
+ * - 单页零概念：去掉「常驻词条库 / 世界书条目集 / 方案」三层拆分，每个方案直接包含「常驻设定 + 本方案世界书条目」
+ * - 一键整套切换：同时写入原生人设框 + 覆写并绑定角色专属原生世界书 PersonaWB_<角色名>（优先原生人设世界书槽位）
+ * - 特殊条目手动开关：任意条目可勾「标为特殊」，默认拦截，生效卡片里一键手动开关，随方案独立记忆
+ * - 深度适配 SillyTavern 伴侣 (st-mate) 与 砚台 · 人设馆 (yantai-persona-studio)：
+ *   官方 .persona_controls_buttons_block 入口收录、双向 PERSONA_UPDATED 同步、关闭人设面板自动收起不漏到聊天页
  */
 
 export const MODULE_NAME = 'persona_worldbook';
 export const BOOK_PREFIX = 'PersonaWB_';
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const INLINE_PANEL_ID = 'pwb-inline-panel';
 const PERSONA_CONTROL_BTN_ID = 'pwb-persona-control-btn';
@@ -57,6 +56,7 @@ let isApplyingPreset = false;
 let initialized = false;
 
 let mountObserver = null;
+let drawerCloseObserver = null;
 let retryTimers = [];
 let registeredEventBindings = [];
 let docChangeHandler = null;
@@ -64,19 +64,14 @@ let keydownHandler = null;
 
 const modalState = {
     open: false,
-    tab: 'presets', // 'presets' | 'bases' | 'bundles'
-    roleFilter: '__ALL__',
+    openedFromPersonaDrawer: false,
+    scope: 'current', // 'current' | 'all'
     search: '',
-    specialSearch: '',
     showSettings: false,
     batchMode: false,
     selectedIds: new Set(),
     editingPresetId: null,
-    editingBaseId: null,
-    editingBundleId: null,
     draftPreset: null,
-    draftBase: null,
-    draftBundle: null,
     availableWorldBooks: [],
     importWorldBookName: '',
 };
@@ -171,7 +166,7 @@ export function getBookNameForRole(roleName) {
 
 function notify(type, message) {
     if (typeof toastr !== 'undefined' && typeof toastr[type] === 'function') {
-        toastr[type](message, '人设世界书管理');
+        toastr[type](message, '人设世界书方案');
     } else {
         console.log(`[PersonaWB][${type}] ${message}`);
     }
@@ -210,9 +205,10 @@ export function createDefaultEntry(overrides = {}) {
 
 export function normalizeEntry(raw = {}) {
     const base = createDefaultEntry();
-    const scanDepthNum = raw.scanDepth === '' || raw.scanDepth === null || raw.scanDepth === undefined
-        ? null
-        : Number(raw.scanDepth);
+    const scanDepthNum =
+        raw.scanDepth === '' || raw.scanDepth === null || raw.scanDepth === undefined
+            ? null
+            : Number(raw.scanDepth);
     return {
         ...base,
         ...raw,
@@ -244,21 +240,21 @@ export function normalizeEntry(raw = {}) {
     };
 }
 
+/**
+ * 统一数据结构，并将 v1/v2 三层拆分的旧数据无损合并进单层方案对象中
+ */
 export function normalizeStore(rawStore) {
     const store = rawStore && typeof rawStore === 'object' ? rawStore : {};
+    const legacyBases = store.baseProfiles && typeof store.baseProfiles === 'object' ? store.baseProfiles : {};
+    const legacyBundles = store.loreBundles && typeof store.loreBundles === 'object' ? store.loreBundles : {};
+
     store.schemaVersion = SCHEMA_VERSION;
-    if (store.activePresetId === undefined) store.activePresetId = null;
     store.activePresetByPersona =
         store.activePresetByPersona && typeof store.activePresetByPersona === 'object'
             ? store.activePresetByPersona
             : {};
     store.managedBookNames = Array.isArray(store.managedBookNames) ? store.managedBookNames : [];
-    store.baseProfiles =
-        store.baseProfiles && typeof store.baseProfiles === 'object' ? store.baseProfiles : {};
-    store.loreBundles =
-        store.loreBundles && typeof store.loreBundles === 'object' ? store.loreBundles : {};
-    store.presets =
-        store.presets && typeof store.presets === 'object' ? store.presets : {};
+    store.presets = store.presets && typeof store.presets === 'object' ? store.presets : {};
 
     store.settings = {
         autoSyncOnPersonaChange: true,
@@ -267,18 +263,37 @@ export function normalizeStore(rawStore) {
         ...(store.settings && typeof store.settings === 'object' ? store.settings : {}),
     };
 
-    Object.values(store.loreBundles).forEach(bundle => {
-        if (!bundle || typeof bundle !== 'object') return;
-        bundle.entries = Array.isArray(bundle.entries)
-            ? bundle.entries.map(e => normalizeEntry(e))
-            : [];
-    });
-
-    Object.values(store.presets).forEach(preset => {
-        if (!preset || typeof preset !== 'object') return;
+    Object.entries(store.presets).forEach(([id, rawPreset]) => {
+        if (!rawPreset || typeof rawPreset !== 'object') {
+            delete store.presets[id];
+            return;
+        }
+        const preset = rawPreset;
+        preset.id = preset.id || id;
+        preset.roleName = String(preset.roleName || '未命名人设').trim();
+        preset.personaKey = String(preset.personaKey || preset.boundPersonaKey || preset.roleName || '__default__');
+        preset.name = String(preset.name || `${preset.roleName} - 方案`).trim();
+        preset.note = String(preset.note || '');
         if (!preset.specialOverrides || typeof preset.specialOverrides !== 'object') {
             preset.specialOverrides = {};
         }
+
+        // 无损迁移旧版 baseProfiles -> preset.baseContent
+        if (typeof preset.baseContent !== 'string') {
+            const legacyBase = preset.baseProfileId ? legacyBases[preset.baseProfileId] : null;
+            preset.baseContent = typeof legacyBase?.content === 'string' ? legacyBase.content : '';
+        }
+
+        // 无损迁移旧版 loreBundles -> preset.entries
+        if (!Array.isArray(preset.entries)) {
+            const legacyBundle = preset.loreBundleId ? legacyBundles[preset.loreBundleId] : null;
+            const rawEntries = Array.isArray(legacyBundle?.entries) ? legacyBundle.entries : [];
+            preset.entries = rawEntries.map(e => normalizeEntry(cloneData(e)));
+        } else {
+            preset.entries = preset.entries.map(e => normalizeEntry(e));
+        }
+
+        preset.updatedAt = Number(preset.updatedAt || Date.now());
     });
 
     return store;
@@ -338,7 +353,7 @@ function getCurrentPersonaInfo() {
 
     const personaName =
         (avatar && powerUser?.personas?.[avatar]) ||
-        (nameInput && nameInput.value) ||
+        (nameInput && (nameInput.value || nameInput.textContent)) ||
         ctx?.name1 ||
         '当前人设';
 
@@ -350,10 +365,35 @@ function getCurrentPersonaInfo() {
 
     return {
         avatar,
-        personaKey: avatar || personaName || '__default__',
+        personaKey: avatar || String(personaName).trim() || '__default__',
         roleName: String(personaName).trim() || '未命名人设',
         description,
     };
+}
+
+export function presetMatchesPersona(preset, personaInfo) {
+    if (!preset || !personaInfo) return false;
+    if (preset.personaKey && personaInfo.personaKey && preset.personaKey === personaInfo.personaKey) {
+        return true;
+    }
+    // 兼容旧版按角色名存的方案（无头像文件名时）
+    if (preset.roleName && personaInfo.roleName && preset.roleName === personaInfo.roleName) {
+        return !preset.personaKey || preset.personaKey === preset.roleName || preset.personaKey === '__default__';
+    }
+    return false;
+}
+
+export function getActivePresetForPersona(store, personaInfo) {
+    if (!store || !personaInfo) return null;
+    const byKey = store.activePresetByPersona?.[personaInfo.personaKey];
+    if (byKey && store.presets?.[byKey]) {
+        return store.presets[byKey];
+    }
+    return null;
+}
+
+function getActivePresetForCurrentPersona() {
+    return getActivePresetForPersona(getStore(), getCurrentPersonaInfo());
 }
 
 function supportsNativePersonaLorebook(powerUser) {
@@ -411,8 +451,8 @@ export function isEntryEffectivelyEnabled(entry, preset) {
     return !entry.disable;
 }
 
-export function computeEffectiveEntries(preset, bundle) {
-    const rawEntries = Array.isArray(bundle?.entries) ? bundle.entries : [];
+export function computeEffectiveEntries(preset) {
+    const rawEntries = Array.isArray(preset?.entries) ? preset.entries : [];
     const allowedUids = new Set();
     let enabledCount = 0;
     let blockedCount = 0;
@@ -589,7 +629,14 @@ function updateGlobalWorldSelection(wi, managedSet, bookNameToActivate) {
     return false;
 }
 
-async function syncWorldBookForPreset(preset, bundle) {
+async function clearManagedGlobalSelection() {
+    const wi = await ensureWorldInfoModule();
+    const store = getStore();
+    const managedSet = new Set(store.managedBookNames);
+    updateGlobalWorldSelection(wi, managedSet, null);
+}
+
+async function syncWorldBookForPreset(preset) {
     const wi = await ensureWorldInfoModule();
     const ctx = getSTContext();
     const powerUser = getPowerUser();
@@ -598,7 +645,7 @@ async function syncWorldBookForPreset(preset, bundle) {
     const createWI = wi?.createNewWorldInfo;
     const updateWIList = wi?.updateWorldInfoList;
 
-    const effective = computeEffectiveEntries(preset, bundle);
+    const effective = computeEffectiveEntries(preset);
 
     if (!loadWI || !saveWI) {
         notify('warning', '未检测到世界书写入接口，已同步常驻词条，请检查 SillyTavern 版本。');
@@ -606,10 +653,10 @@ async function syncWorldBookForPreset(preset, bundle) {
     }
 
     const store = getStore();
-    const bookName = getBookNameForRole(preset.roleName);
+    const currentPersona = getCurrentPersonaInfo();
+    const bookName = getBookNameForRole(currentPersona.roleName || preset.roleName);
     const shouldActivate = effective.enabledCount > 0;
 
-    // 1. 若目标专属世界书尚不存在，静默创建
     const existingNames = Array.isArray(wi?.world_names) ? wi.world_names : [];
     if (shouldActivate || existingNames.includes(bookName)) {
         if (!existingNames.includes(bookName) && typeof createWI === 'function') {
@@ -620,7 +667,6 @@ async function syncWorldBookForPreset(preset, bundle) {
             }
         }
 
-        // 2. 读取并覆写本方案的整套世界书条目（含已拦截条目的 disable: true 状态）
         let bookData = null;
         try {
             bookData = await loadWI(bookName);
@@ -662,7 +708,6 @@ async function syncWorldBookForPreset(preset, bundle) {
             if (descriptor) descriptor.lorebook = bookName;
             powerUser.persona_description_lorebook = bookName;
         } else if (isManagedBookName(currentBound, managedSet)) {
-            // 仅解绑本扩展管理的专属书，绝不覆盖用户自己手动绑定的其他世界书
             if (descriptor) descriptor.lorebook = '';
             powerUser.persona_description_lorebook = '';
         }
@@ -674,10 +719,8 @@ async function syncWorldBookForPreset(preset, bundle) {
             }
         }
 
-        // 清理全局世界书里可能残留的旧版 PersonaWB_*，避免双份注入
         updateGlobalWorldSelection(wi, managedSet, null);
     } else {
-        // 兼容旧版 ST：仅维护全局世界书列表中的本扩展专属书，绝不触碰聊天世界书或用户其他全局书
         updateGlobalWorldSelection(wi, managedSet, shouldActivate ? bookName : null);
     }
 
@@ -713,9 +756,7 @@ function updatePersonaControlButton() {
     const isActive = Boolean(active);
     btn.classList.toggle('active', isActive);
     btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
-    btn.title = isActive
-        ? `人设世界书方案（当前：${active.name}）`
-        : '人设世界书方案';
+    btn.title = isActive ? `人设世界书方案（当前：${active.name}）` : '人设世界书方案';
 }
 
 function mountPersonaControlButton() {
@@ -740,7 +781,7 @@ function mountPersonaControlButton() {
     const triggerOpen = e => {
         e.preventDefault();
         e.stopPropagation();
-        openModal('presets');
+        openModal({ fromPersonaDrawer: true });
     };
     btn.addEventListener('click', triggerOpen);
     btn.addEventListener('keydown', e => {
@@ -758,7 +799,6 @@ function mountPersonaControlButton() {
 
     updatePersonaControlButton();
 
-    // 若「砚台 · 人设馆」已先挂载且尚未收录本按钮，触发一次 PERSONA_UPDATED 让其刷新顶部第三方插件栏
     const ytWorkspace = document.getElementById('yt-persona-native-workspace');
     if (ytWorkspace && !ytWorkspace.querySelector(`[data-ext-key="${PERSONA_CONTROL_BTN_ID}"]`)) {
         notifyPersonaUpdated();
@@ -778,22 +818,17 @@ async function applyPreset(presetId, { silent = false, skipDescriptionWrite = fa
             return;
         }
 
-        const base = store.baseProfiles[preset.baseProfileId];
-        const bundle = store.loreBundles[preset.loreBundleId];
+        const currentPersona = getCurrentPersonaInfo();
 
-        // 1. 切换常驻词条
-        if (!skipDescriptionWrite && base) {
-            writePersonaDescription(base.content || '');
+        if (!skipDescriptionWrite && typeof preset.baseContent === 'string') {
+            writePersonaDescription(preset.baseContent);
         }
 
-        // 2. 整套切换世界书条目（同步写入 + 槽位绑定）
-        const wiRes = await syncWorldBookForPreset(preset, bundle);
+        const wiRes = await syncWorldBookForPreset(preset);
 
-        // 3. 记录激活状态
-        const currentPersona = getCurrentPersonaInfo();
-        store.activePresetId = preset.id;
         store.activePresetByPersona[currentPersona.personaKey] = preset.id;
-        preset.boundPersonaKey = currentPersona.personaKey;
+        preset.personaKey = currentPersona.personaKey;
+        preset.roleName = currentPersona.roleName;
         saveStore();
 
         renderInlinePanel();
@@ -805,7 +840,7 @@ async function applyPreset(presetId, { silent = false, skipDescriptionWrite = fa
             const slotLabel = wiRes?.bindingMode === 'persona-native' ? '原生人设槽位' : '全局专属槽位';
             notify(
                 'success',
-                `已整套切换至「${preset.name}」（${slotLabel}：启用 ${wiRes?.enabledCount ?? 0} 条 / 拦截 ${wiRes?.blockedCount ?? 0} 条）`
+                `已切换「${currentPersona.roleName}」至「${preset.name}」（${slotLabel}：启用 ${wiRes?.enabledCount ?? 0} 条 / 拦截 ${wiRes?.blockedCount ?? 0} 条）`
             );
         }
     } finally {
@@ -813,14 +848,15 @@ async function applyPreset(presetId, { silent = false, skipDescriptionWrite = fa
     }
 }
 
-export function filterLoadedWorldInfoPayload(payload, store, activePreset) {
+export function filterLoadedWorldInfoPayload(payload, store, activePreset, currentRoleName = '') {
     if (!payload || typeof payload !== 'object') return 0;
     if (!store?.settings?.runtimeIntercept) return 0;
 
     const managedSet = new Set(store.managedBookNames || []);
-    const activeBookName = activePreset ? getBookNameForRole(activePreset.roleName) : null;
-    const activeBundle = activePreset ? store.loreBundles?.[activePreset.loreBundleId] : null;
-    const effective = activePreset ? computeEffectiveEntries(activePreset, activeBundle) : null;
+    const activeBookName = activePreset
+        ? getBookNameForRole(currentRoleName || activePreset.roleName)
+        : null;
+    const effective = activePreset ? computeEffectiveEntries(activePreset) : null;
     const allowedUids = effective ? effective.allowedUids : new Set();
 
     let removed = 0;
@@ -832,7 +868,7 @@ export function filterLoadedWorldInfoPayload(payload, store, activePreset) {
             const worldName = item.world;
             if (!isManagedBookName(worldName, managedSet)) continue;
 
-            // 仅拦截本扩展管理的 PersonaWB_*：非当前方案书全部拦截，当前方案书按 allowedUids 二次校验
+            // 仅过滤本扩展管理的 PersonaWB_*：非当前人设生效方案的一律拦截
             if (!activeBookName || worldName !== activeBookName || !allowedUids.has(Number(item.uid))) {
                 list.splice(i, 1);
                 removed++;
@@ -840,44 +876,10 @@ export function filterLoadedWorldInfoPayload(payload, store, activePreset) {
         }
     };
 
-    // 仅过滤 personaLore 与 globalLore；绝不碰 chatLore（保护伴侣砚台记忆书）和 characterLore（保护角色卡主世界书）
+    // 绝不触碰 chatLore（保护伴侣砚台记忆书）与 characterLore（保护角色卡主世界书）
     filterList(payload.personaLore);
     filterList(payload.globalLore);
     return removed;
-}
-
-function getAllRoleNames() {
-    const store = getStore();
-    const set = new Set();
-    const current = getCurrentPersonaInfo().roleName;
-    if (current) set.add(current);
-    Object.values(store.presets).forEach(p => p.roleName && set.add(p.roleName));
-    Object.values(store.baseProfiles).forEach(b => b.roleName && set.add(b.roleName));
-    Object.values(store.loreBundles).forEach(l => l.roleName && set.add(l.roleName));
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'zh-CN'));
-}
-
-function countBaseReferences(baseId) {
-    const store = getStore();
-    return Object.values(store.presets).filter(p => p.baseProfileId === baseId);
-}
-
-function countBundleReferences(bundleId) {
-    const store = getStore();
-    return Object.values(store.presets).filter(p => p.loreBundleId === bundleId);
-}
-
-function getActivePresetForCurrentPersona() {
-    const store = getStore();
-    const current = getCurrentPersonaInfo();
-    const byPersonaId = store.activePresetByPersona[current.personaKey];
-    if (byPersonaId && store.presets[byPersonaId]) {
-        return store.presets[byPersonaId];
-    }
-    if (store.activePresetId && store.presets[store.activePresetId]) {
-        return store.presets[store.activePresetId];
-    }
-    return null;
 }
 
 async function toggleSpecialEntryForActivePreset(entryId, nextChecked) {
@@ -889,8 +891,7 @@ async function toggleSpecialEntryForActivePreset(entryId, nextChecked) {
     active.updatedAt = Date.now();
     saveStore();
 
-    const bundle = store.loreBundles[active.loreBundleId];
-    const wiRes = await syncWorldBookForPreset(active, bundle);
+    const wiRes = await syncWorldBookForPreset(active);
     renderInlinePanel();
     updatePersonaControlButton();
     if (modalState.open) renderModal();
@@ -901,98 +902,30 @@ async function toggleSpecialEntryForActivePreset(entryId, nextChecked) {
     );
 }
 
-function quickCreateFromCurrent(mode = 'full') {
-    const store = getStore();
+function getPresetsForScope(store, currentPersona, scope = 'current') {
+    const all = Object.values(store.presets);
+    const scoped =
+        scope === 'all'
+            ? all
+            : all.filter(p => presetMatchesPersona(p, currentPersona));
+    return scoped.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+function createDraftPresetFromCurrent(overrides = {}) {
     const current = getCurrentPersonaInfo();
-    const activePreset = getActivePresetForCurrentPersona();
-
-    if (mode === 'new-base-reuse-bundle' && activePreset) {
-        const newBaseId = uid('base');
-        store.baseProfiles[newBaseId] = {
-            id: newBaseId,
-            roleName: activePreset.roleName || current.roleName,
-            title: `${activePreset.roleName || current.roleName} - 常驻新版本`,
-            content: current.description || '',
-            updatedAt: Date.now(),
-        };
-        const newPresetId = uid('preset');
-        store.presets[newPresetId] = {
-            id: newPresetId,
-            roleName: activePreset.roleName || current.roleName,
-            name: `${activePreset.name} (新常驻)`,
-            note: '仅更换常驻词条，复用原有世界书条目集',
-            baseProfileId: newBaseId,
-            loreBundleId: activePreset.loreBundleId,
-            specialOverrides: cloneData(activePreset.specialOverrides || {}),
-            boundPersonaKey: current.personaKey,
-            updatedAt: Date.now(),
-        };
-        saveStore();
-        openModal('presets', { editPresetId: newPresetId });
-        notify('info', '已复制当前人设框为新常驻词条并复用当前世界书，请修改方案名称后保存。');
-        return;
-    }
-
-    if (mode === 'reuse-base-new-bundle' && activePreset) {
-        const newBundleId = uid('bundle');
-        store.loreBundles[newBundleId] = {
-            id: newBundleId,
-            roleName: activePreset.roleName || current.roleName,
-            title: `${activePreset.roleName || current.roleName} - 新世界书线`,
-            entries: [createDefaultEntry({ comment: '背景 / 阶段设定 1' })],
-            updatedAt: Date.now(),
-        };
-        const newPresetId = uid('preset');
-        store.presets[newPresetId] = {
-            id: newPresetId,
-            roleName: activePreset.roleName || current.roleName,
-            name: `${activePreset.name} (新世界书线)`,
-            note: '复用原有常驻词条，搭配全新世界书条目集',
-            baseProfileId: activePreset.baseProfileId,
-            loreBundleId: newBundleId,
-            specialOverrides: {},
-            boundPersonaKey: current.personaKey,
-            updatedAt: Date.now(),
-        };
-        saveStore();
-        openModal('bundles', { editBundleId: newBundleId });
-        notify('info', '已复用当前常驻词条并新建世界书条目集，可以直接添加条目。');
-        return;
-    }
-
-    // 默认：从当前原生人设框新建完整一套方案
-    const baseId = uid('base');
-    const bundleId = uid('bundle');
-    const presetId = uid('preset');
-    const roleName = current.roleName;
-
-    store.baseProfiles[baseId] = {
-        id: baseId,
-        roleName,
-        title: `${roleName} - 常驻基础版`,
-        content: current.description || '',
-        updatedAt: Date.now(),
-    };
-    store.loreBundles[bundleId] = {
-        id: bundleId,
-        roleName,
-        title: `${roleName} - 世界书条目集`,
-        entries: [createDefaultEntry({ comment: '过去经历 / 隐藏设定' })],
-        updatedAt: Date.now(),
-    };
-    store.presets[presetId] = {
-        id: presetId,
-        roleName,
-        name: `${roleName} - 方案 1`,
+    const existingCount = getPresetsForScope(getStore(), current, 'current').length;
+    return {
+        id: uid('preset'),
+        personaKey: current.personaKey,
+        roleName: current.roleName,
+        name: `${current.roleName} · 方案 ${existingCount + 1}`,
         note: '',
-        baseProfileId: baseId,
-        loreBundleId: bundleId,
+        baseContent: current.description || '',
+        entries: [],
         specialOverrides: {},
-        boundPersonaKey: current.personaKey,
         updatedAt: Date.now(),
+        ...overrides,
     };
-    saveStore();
-    openModal('presets', { editPresetId: presetId });
 }
 
 function renderInlinePanel() {
@@ -1002,24 +935,20 @@ function renderInlinePanel() {
 
     const store = getStore();
     const current = getCurrentPersonaInfo();
-    const allPresets = Object.values(store.presets).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    const myPresets = getPresetsForScope(store, current, 'current');
     const activePreset = getActivePresetForCurrentPersona();
+    const eff = activePreset ? computeEffectiveEntries(activePreset) : null;
+    const specialEntries = (activePreset?.entries || []).filter(e => e.isSpecial);
 
-    const activeBase = activePreset ? store.baseProfiles[activePreset.baseProfileId] : null;
-    const activeBundle = activePreset ? store.loreBundles[activePreset.loreBundleId] : null;
-    const eff = activePreset ? computeEffectiveEntries(activePreset, activeBundle) : null;
-    const specialEntries = (activeBundle?.entries || []).filter(e => e.isSpecial);
-
-    const optionsHtml = allPresets.length
-        ? allPresets
+    const optionsHtml = myPresets.length
+        ? myPresets
               .map(p => {
                   const selected = activePreset && activePreset.id === p.id ? 'selected' : '';
-                  const bundle = store.loreBundles[p.loreBundleId];
-                  const stats = computeEffectiveEntries(p, bundle);
-                  return `<option value="${escapeHtml(p.id)}" ${selected}>[${escapeHtml(p.roleName)}] ${escapeHtml(p.name)}（${stats.enabledCount}/${stats.totalCount}条）</option>`;
+                  const stats = computeEffectiveEntries(p);
+                  return `<option value="${escapeHtml(p.id)}" ${selected}>${escapeHtml(p.name)}（${stats.enabledCount}/${stats.totalCount}条）</option>`;
               })
               .join('')
-        : '<option value="">暂无已保存方案，点击下方新建</option>';
+        : '<option value="">当前人设暂无方案，点下方「新建方案」</option>';
 
     const specialQuickHtml =
         activePreset && specialEntries.length
@@ -1031,7 +960,7 @@ function renderInlinePanel() {
                             .map(entry => {
                                 const on = Boolean(activePreset.specialOverrides?.[entry.id]);
                                 return `
-                                    <label class="pwb-special-pill ${on ? 'pwb-special-on' : ''}" title="${escapeHtml(entry.tag ? `[${entry.tag}] ` : '')}${escapeHtml(entry.comment || '未命名条目')}">
+                                    <label class="pwb-special-pill ${on ? 'pwb-special-on' : ''}">
                                         <input type="checkbox" data-pwb-inline-special="${escapeHtml(entry.id)}" ${on ? 'checked' : ''}>
                                         <span>${escapeHtml(entry.comment || '未命名特殊条目')}</span>
                                     </label>
@@ -1043,58 +972,37 @@ function renderInlinePanel() {
             `
             : '';
 
-    const nativeSlotReady =
-        store.settings.preferNativePersonaLorebook && supportsNativePersonaLorebook(getPowerUser());
-
     container.innerHTML = `
         <div class="pwb-header">
             <div class="pwb-title-group">
                 <i class="fa-solid fa-book-bookmark"></i>
                 <span>人设世界书方案</span>
+                <span class="pwb-badge">${escapeHtml(current.roleName)}</span>
                 ${
                     activePreset
-                        ? `<span class="pwb-badge pwb-badge-active" title="${escapeHtml(activePreset.note || '')}">${escapeHtml(activePreset.name)}</span>`
-                        : `<span class="pwb-badge">未启用方案</span>`
+                        ? `<span class="pwb-badge pwb-badge-active">${escapeHtml(activePreset.name)}</span>`
+                        : ''
                 }
-                <span class="pwb-badge" title="绑定模式">${nativeSlotReady ? '原生人设槽位' : '全局专属槽位'}</span>
             </div>
             <div class="pwb-row">
-                <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-action="open-bundles">
-                    <i class="fa-solid fa-list-ul"></i> 编辑条目
+                <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-primary" data-pwb-action="open-new">
+                    <i class="fa-solid fa-plus"></i> 新建方案
                 </button>
-                <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-primary" data-pwb-action="open-manager">
-                    <i class="fa-solid fa-sliders"></i> 方案管理
+                <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-action="open-manager">
+                    <i class="fa-solid fa-sliders"></i> 管理 (${myPresets.length})
                 </button>
             </div>
         </div>
 
         <div class="pwb-row">
             <div class="pwb-grow">
-                <select class="pwb-select" id="pwb-quick-preset-select" aria-label="选择人设方案">
+                <select class="pwb-select" id="pwb-quick-preset-select" aria-label="选择当前人设方案">
                     ${optionsHtml}
                 </select>
             </div>
-            <button type="button" class="pwb-btn pwb-btn-primary" data-pwb-action="apply-selected" ${allPresets.length ? '' : 'disabled'}>
-                <i class="fa-solid fa-rotate"></i> 一键整套切换
+            <button type="button" class="pwb-btn pwb-btn-primary" data-pwb-action="apply-selected" ${myPresets.length ? '' : 'disabled'}>
+                <i class="fa-solid fa-rotate"></i> 切换方案
             </button>
-        </div>
-
-        <div class="pwb-row">
-            <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-action="quick-new-full">
-                <i class="fa-solid fa-plus"></i> 从当前人设新建方案
-            </button>
-            ${
-                activePreset
-                    ? `
-                <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-action="quick-new-base" title="保留当前世界书条目集，仅把当前人设框存为新常驻版本">
-                    <i class="fa-solid fa-clone"></i> 只换常驻另存方案
-                </button>
-                <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-action="quick-new-bundle" title="保留当前常驻词条，新建另一套世界书条目集">
-                    <i class="fa-solid fa-code-branch"></i> 只换世界书另存方案
-                </button>
-            `
-                    : ''
-            }
         </div>
 
         ${specialQuickHtml}
@@ -1102,8 +1010,8 @@ function renderInlinePanel() {
         <div class="pwb-summary-line">
             ${
                 activePreset
-                    ? `当前组合：常驻「<b>${escapeHtml(activeBase?.title || '未绑定')}</b>」 + 世界书「<b>${escapeHtml(activeBundle?.title || '未绑定')}</b>」（启用 ${eff.enabledCount} / 拦截 ${eff.blockedCount}，同步至 <code>${escapeHtml(getBookNameForRole(activePreset.roleName))}</code>）${activePreset.note ? `<br>备注：${escapeHtml(activePreset.note)}` : ''}`
-                    : `当前识别人设：<b>${escapeHtml(current.roleName)}</b>。把常驻外貌留在上方输入框，把阶段设定/隐藏背景放进人设世界书方案，切方案时整套切换且互不串台。`
+                    ? `生效中：世界书启用 ${eff.enabledCount} 条 / 拦截 ${eff.blockedCount} 条（绑定至 <code>${escapeHtml(getBookNameForRole(current.roleName))}</code>）`
+                    : `方案跟着当前 User 人设走。点「新建方案」即可直接把经历拆进专属世界书并存成多个版本。`
             }
         </div>
     `;
@@ -1121,31 +1029,51 @@ async function refreshAvailableWorldBooks() {
     }
 }
 
-async function openModal(tab = 'presets', opts = {}) {
+function stopDrawerCloseWatcher() {
+    if (drawerCloseObserver) {
+        drawerCloseObserver.disconnect();
+        drawerCloseObserver = null;
+    }
+}
+
+function startDrawerCloseWatcher() {
+    stopDrawerCloseWatcher();
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const drawer = document.getElementById('PersonaManagement');
+    if (!drawer) return;
+
+    drawerCloseObserver = new MutationObserver(() => {
+        if (!modalState.open || !modalState.openedFromPersonaDrawer) return;
+        const isOpen = drawer.classList.contains('openDrawer') && !drawer.hidden;
+        if (!isOpen) {
+            closeModal();
+        }
+    });
+    drawerCloseObserver.observe(drawer, { attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+}
+
+async function openModal(opts = {}) {
     modalState.open = true;
-    modalState.tab = tab;
+    modalState.openedFromPersonaDrawer = Boolean(opts.fromPersonaDrawer);
+    modalState.scope = 'current';
     modalState.batchMode = false;
     modalState.selectedIds = new Set();
     modalState.editingPresetId = opts.editPresetId || null;
-    modalState.editingBaseId = opts.editBaseId || null;
-    modalState.editingBundleId = opts.editBundleId || null;
     modalState.draftPreset = null;
-    modalState.draftBase = null;
-    modalState.draftBundle = null;
 
     const store = getStore();
-    if (modalState.editingPresetId && store.presets[modalState.editingPresetId]) {
+    if (opts.createNew) {
+        modalState.draftPreset = createDraftPresetFromCurrent();
+        await refreshAvailableWorldBooks();
+    } else if (modalState.editingPresetId && store.presets[modalState.editingPresetId]) {
         modalState.draftPreset = cloneData(store.presets[modalState.editingPresetId]);
-    }
-    if (modalState.editingBaseId && store.baseProfiles[modalState.editingBaseId]) {
-        modalState.draftBase = cloneData(store.baseProfiles[modalState.editingBaseId]);
-    }
-    if (modalState.editingBundleId && store.loreBundles[modalState.editingBundleId]) {
-        modalState.draftBundle = cloneData(store.loreBundles[modalState.editingBundleId]);
+        await refreshAvailableWorldBooks();
     }
 
-    if (tab === 'bundles' || modalState.draftBundle) {
-        await refreshAvailableWorldBooks();
+    if (modalState.openedFromPersonaDrawer) {
+        startDrawerCloseWatcher();
+    } else {
+        stopDrawerCloseWatcher();
     }
 
     renderModal();
@@ -1153,6 +1081,10 @@ async function openModal(tab = 'presets', opts = {}) {
 
 function closeModal() {
     modalState.open = false;
+    modalState.openedFromPersonaDrawer = false;
+    modalState.editingPresetId = null;
+    modalState.draftPreset = null;
+    stopDrawerCloseWatcher();
     if (typeof document === 'undefined') return;
     const el = document.querySelector(`#${MODAL_BACKDROP_ID}`);
     if (el) el.remove();
@@ -1165,12 +1097,12 @@ function renderSettingsPanel(store) {
             <div class="pwb-card-title">扩展与拦截选项</div>
             <div class="pwb-setting-row">
                 <div class="pwb-setting-copy">
-                    <div><b>优先使用原生人设世界书槽位</b></div>
+                    <div><b>优先绑定原生人设世界书槽位</b></div>
                     <div class="pwb-help-text">
                         ${
                             nativeSupported
-                                ? '已检测到当前酒馆支持原生人设世界书绑定，开启后不会占用全局世界书列表。'
-                                : '当前酒馆未检测到原生人设世界书槽位，将自动使用全局专属书（PersonaWB_*）兼容模式。'
+                                ? '当前酒馆支持原生人设世界书槽位，开启后不会占用全局世界书列表。'
+                                : '未检测到原生人设世界书槽位，将自动使用全局专属书（PersonaWB_*）兼容模式。'
                         }
                     </div>
                 </div>
@@ -1181,8 +1113,8 @@ function renderSettingsPanel(store) {
             </div>
             <div class="pwb-setting-row">
                 <div class="pwb-setting-copy">
-                    <div><b>切原生 User 人设时自动同步专属世界书</b></div>
-                    <div class="pwb-help-text">在酒馆笑脸面板或伴侣人设馆切换不同 User 人设时，自动切到该人设上次启用的世界书方案。</div>
+                    <div><b>切换 User 人设时自动跟随该人设的方案</b></div>
+                    <div class="pwb-help-text">在笑脸面板或砚台人设馆切到别的 User 时，自动同步该 User 上次启用的世界书方案。</div>
                 </div>
                 <label class="pwb-checkbox-label">
                     <input type="checkbox" data-pwb-setting="autoSyncOnPersonaChange" ${store.settings.autoSyncOnPersonaChange ? 'checked' : ''}>
@@ -1192,7 +1124,7 @@ function renderSettingsPanel(store) {
             <div class="pwb-setting-row">
                 <div class="pwb-setting-copy">
                     <div><b>发送前二次拦截防串台</b></div>
-                    <div class="pwb-help-text">在世界书发送给 AI 前再校验一次，拦截非当前方案的 PersonaWB_* 及未勾选的特殊条目（不碰聊天记忆书和角色卡主世界书）。</div>
+                    <div class="pwb-help-text">发给 AI 前再核对一次，拦截非当前人设/未开启的专属条目（绝不碰聊天记忆书与角色卡主世界书）。</div>
                 </div>
                 <label class="pwb-checkbox-label">
                     <input type="checkbox" data-pwb-setting="runtimeIntercept" ${store.settings.runtimeIntercept ? 'checked' : ''}>
@@ -1200,6 +1132,375 @@ function renderSettingsPanel(store) {
                 </label>
             </div>
         </div>
+    `;
+}
+
+function renderTriStateOptions(val) {
+    const strVal = val === true ? 'true' : val === false ? 'false' : 'null';
+    return TRI_STATE_OPTIONS.map(
+        opt => `<option value="${opt.value}" ${strVal === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+    ).join('');
+}
+
+function renderPresetEditor() {
+    const dp = modalState.draftPreset;
+    if (!dp) return '';
+
+    const wbOpts = [
+        '<option value="">-- 从酒馆现有世界书导入条目（可选） --</option>',
+        ...modalState.availableWorldBooks.map(
+            name => `<option value="${escapeHtml(name)}" ${modalState.importWorldBookName === name ? 'selected' : ''}>${escapeHtml(name)}</option>`
+        ),
+    ].join('');
+
+    const entriesHtml = (dp.entries || [])
+        .map((rawEntry, idx) => {
+            const entry = normalizeEntry(rawEntry);
+            const posOptions = POSITION_OPTIONS.map(
+                opt => `<option value="${opt.value}" ${Number(entry.position) === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+            ).join('');
+            const logicOptions = SELECTIVE_LOGIC_OPTIONS.map(
+                opt => `<option value="${opt.value}" ${Number(entry.selectiveLogic) === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+            ).join('');
+            const roleOptions = DEPTH_ROLE_OPTIONS.map(
+                opt => `<option value="${opt.value}" ${Number(entry.role) === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+            ).join('');
+
+            return `
+                <div class="pwb-entry-card" data-pwb-entry-idx="${idx}">
+                    <div class="pwb-card-top">
+                        <div class="pwb-card-title-wrap">
+                            <label class="pwb-checkbox-label" title="${entry.isSpecial ? '已标记为特殊条目：由方案卡片上的手动开关控制' : '控制该条目在当前方案中是否启用'}">
+                                <input type="checkbox" data-pwb-entry-field="enabled" data-idx="${idx}" ${entry.disable ? '' : 'checked'} ${entry.isSpecial ? 'disabled' : ''}>
+                                <span>${entry.isSpecial ? '手动控制' : '启用'}</span>
+                            </label>
+                            <label class="pwb-checkbox-label" title="勾选后默认拦截，需在方案卡片里手动点选开启">
+                                <input type="checkbox" data-pwb-entry-field="isSpecial" data-idx="${idx}" ${entry.isSpecial ? 'checked' : ''}>
+                                <span>标为特殊</span>
+                            </label>
+                            <button type="button" class="pwb-btn pwb-btn-sm ${entry.constant ? 'pwb-badge-blue' : 'pwb-badge-green'}" data-pwb-entry-toggle-const="${idx}" title="点击切换蓝灯常驻 / 绿灯关键词触发">
+                                ${entry.constant ? '🔵 蓝灯常驻' : '🟢 绿灯触发'}
+                            </button>
+                            <span class="pwb-card-title">#${idx + 1}</span>
+                        </div>
+                        <div class="pwb-row">
+                            <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-entry-dup="${idx}">复制</button>
+                            <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-danger" data-pwb-entry-del="${idx}">删除</button>
+                        </div>
+                    </div>
+
+                    <div class="pwb-grid-2">
+                        <div class="pwb-field">
+                            <label>条目标题</label>
+                            <input type="text" class="pwb-input" data-pwb-entry-field="comment" data-idx="${idx}" value="${escapeHtml(entry.comment || '')}" placeholder="例如：童年经历 / 隐藏身份">
+                        </div>
+                        <div class="pwb-field">
+                            <label>触发关键词（逗号分隔，蓝灯可留空）</label>
+                            <input type="text" class="pwb-input" data-pwb-entry-field="key" data-idx="${idx}" value="${escapeHtml(formatKeywords(entry.key))}" placeholder="例如：过去, 童年, 秘密">
+                        </div>
+                    </div>
+
+                    <div class="pwb-field">
+                        <label>条目正文</label>
+                        <textarea class="pwb-textarea" rows="3" data-pwb-entry-field="content" data-idx="${idx}" placeholder="填写仅在需要时发给 AI 的经历、关系或阶段设定...">${escapeHtml(entry.content || '')}</textarea>
+                    </div>
+
+                    <details class="pwb-entry-advanced">
+                        <summary>更多世界书参数（位置 / 深度 / 顺序 / 概率 / 递归，与原生世界书一致）</summary>
+                        <div class="pwb-grid-3" style="margin-top: 8px;">
+                            <div class="pwb-field">
+                                <label>插入位置</label>
+                                <select class="pwb-select" data-pwb-entry-field="position" data-idx="${idx}">${posOptions}</select>
+                            </div>
+                            <div class="pwb-field">
+                                <label>顺序 (Order)</label>
+                                <input type="number" class="pwb-input" data-pwb-entry-field="order" data-idx="${idx}" value="${Number(entry.order ?? 100)}">
+                            </div>
+                            <div class="pwb-field">
+                                <label>触发概率 (%)</label>
+                                <input type="number" min="0" max="100" class="pwb-input" data-pwb-entry-field="probability" data-idx="${idx}" value="${Number(entry.probability ?? 100)}">
+                            </div>
+                        </div>
+                        <div class="pwb-grid-3" style="margin-top: 6px;">
+                            <div class="pwb-field">
+                                <label>@D 插入深度</label>
+                                <input type="number" min="0" class="pwb-input" data-pwb-entry-field="depth" data-idx="${idx}" value="${Number(entry.depth ?? 4)}">
+                            </div>
+                            <div class="pwb-field">
+                                <label>@D 插入角色</label>
+                                <select class="pwb-select" data-pwb-entry-field="role" data-idx="${idx}">${roleOptions}</select>
+                            </div>
+                            <div class="pwb-field">
+                                <label>次关键词逻辑</label>
+                                <select class="pwb-select" data-pwb-entry-field="selectiveLogic" data-idx="${idx}">${logicOptions}</select>
+                            </div>
+                        </div>
+                        <div class="pwb-grid-3" style="margin-top: 6px;">
+                            <div class="pwb-field">
+                                <label>扫描深度（留空跟随全局）</label>
+                                <input type="number" min="0" class="pwb-input" data-pwb-entry-field="scanDepth" data-idx="${idx}" value="${entry.scanDepth === null ? '' : Number(entry.scanDepth)}" placeholder="全局默认">
+                            </div>
+                            <div class="pwb-field">
+                                <label>区分大小写</label>
+                                <select class="pwb-select" data-pwb-entry-field="caseSensitive" data-idx="${idx}">${renderTriStateOptions(entry.caseSensitive)}</select>
+                            </div>
+                            <div class="pwb-field">
+                                <label>全词匹配</label>
+                                <select class="pwb-select" data-pwb-entry-field="matchWholeWords" data-idx="${idx}">${renderTriStateOptions(entry.matchWholeWords)}</select>
+                            </div>
+                        </div>
+                        <div class="pwb-grid-3" style="margin-top: 6px;">
+                            <div class="pwb-field">
+                                <label>黏性 (Sticky)</label>
+                                <input type="number" min="0" class="pwb-input" data-pwb-entry-field="sticky" data-idx="${idx}" value="${Number(entry.sticky ?? 0)}">
+                            </div>
+                            <div class="pwb-field">
+                                <label>冷却 (Cooldown)</label>
+                                <input type="number" min="0" class="pwb-input" data-pwb-entry-field="cooldown" data-idx="${idx}" value="${Number(entry.cooldown ?? 0)}">
+                            </div>
+                            <div class="pwb-field">
+                                <label>延迟 (Delay)</label>
+                                <input type="number" min="0" class="pwb-input" data-pwb-entry-field="delay" data-idx="${idx}" value="${Number(entry.delay ?? 0)}">
+                            </div>
+                        </div>
+                        <div class="pwb-grid-2" style="margin-top: 6px;">
+                            <div class="pwb-field">
+                                <label>次关键词（可选，逗号分隔）</label>
+                                <input type="text" class="pwb-input" data-pwb-entry-field="keysecondary" data-idx="${idx}" value="${escapeHtml(formatKeywords(entry.keysecondary))}" placeholder="留空不启用">
+                            </div>
+                            <div class="pwb-field">
+                                <label>分组标签（可选）</label>
+                                <input type="text" class="pwb-input" data-pwb-entry-field="tag" data-idx="${idx}" value="${escapeHtml(entry.tag || '')}" placeholder="例如：主线 / 武装">
+                            </div>
+                        </div>
+                        <div class="pwb-row" style="margin-top: 8px;">
+                            <label class="pwb-checkbox-label">
+                                <input type="checkbox" data-pwb-entry-field="useProbability" data-idx="${idx}" ${entry.useProbability !== false ? 'checked' : ''}>
+                                <span>启用概率判定</span>
+                            </label>
+                            <label class="pwb-checkbox-label">
+                                <input type="checkbox" data-pwb-entry-field="excludeRecursion" data-idx="${idx}" ${entry.excludeRecursion ? 'checked' : ''}>
+                                <span>不可被递归触发</span>
+                            </label>
+                            <label class="pwb-checkbox-label">
+                                <input type="checkbox" data-pwb-entry-field="preventRecursion" data-idx="${idx}" ${entry.preventRecursion ? 'checked' : ''}>
+                                <span>防止继续递归</span>
+                            </label>
+                            <label class="pwb-checkbox-label">
+                                <input type="checkbox" data-pwb-entry-field="delayUntilRecursion" data-idx="${idx}" ${entry.delayUntilRecursion ? 'checked' : ''}>
+                                <span>仅在递归时触发</span>
+                            </label>
+                        </div>
+                    </details>
+                </div>
+            `;
+        })
+        .join('');
+
+    return `
+        <div class="pwb-form-box">
+            <div class="pwb-card-top">
+                <div class="pwb-card-title">${modalState.editingPresetId ? '编辑方案' : '新建方案'}（绑定至：${escapeHtml(dp.roleName)}）</div>
+                <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="cancel-edit">返回列表</button>
+            </div>
+
+            <div class="pwb-grid-2">
+                <div class="pwb-field">
+                    <label>方案名称</label>
+                    <input type="text" class="pwb-input" data-pwb-draft="name" value="${escapeHtml(dp.name || '')}" placeholder="例如：日常版 / 少年期 / 十年后">
+                </div>
+                <div class="pwb-field">
+                    <label>备注（可选）</label>
+                    <input type="text" class="pwb-input" data-pwb-draft="note" value="${escapeHtml(dp.note || '')}" placeholder="例如：只放外貌常驻，过往经历走绿灯">
+                </div>
+            </div>
+
+            <div class="pwb-field">
+                <div class="pwb-row" style="justify-content: space-between;">
+                    <label>常驻人设（写入笑脸人设框，每轮对 AI 可见）</label>
+                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="fill-from-native">
+                        <i class="fa-solid fa-file-import"></i> 读取当前人设框
+                    </button>
+                </div>
+                <textarea class="pwb-textarea" rows="5" data-pwb-draft="baseContent" placeholder="留放外貌、基础性格、公开身份等常驻设定...">${escapeHtml(dp.baseContent || '')}</textarea>
+            </div>
+
+            <div class="pwb-section-head">
+                <div class="pwb-title-group">
+                    <span>专属世界书条目（共 ${(dp.entries || []).length} 条）</span>
+                    <span class="pwb-help-text">默认绿灯触发 + 防递归</span>
+                </div>
+                <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-primary" data-pwb-modal="add-entry">
+                    <i class="fa-solid fa-plus"></i> 添加世界书条目
+                </button>
+            </div>
+
+            <div class="pwb-import-bar">
+                <div class="pwb-grow">
+                    <select class="pwb-select" data-pwb-import-wb="select" aria-label="从现有世界书导入">${wbOpts}</select>
+                </div>
+                <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="import-from-native-wb" ${modalState.importWorldBookName ? '' : 'disabled'}>
+                    <i class="fa-solid fa-file-import"></i> 导入条目
+                </button>
+                <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="refresh-native-wbs" title="刷新世界书列表">
+                    <i class="fa-solid fa-arrows-rotate"></i>
+                </button>
+            </div>
+
+            <div class="pwb-card-list">
+                ${entriesHtml || '<div class="pwb-empty">还没有世界书条目。点上方「+ 添加世界书条目」直接写，或者从现有世界书一键导入。</div>'}
+            </div>
+
+            <div class="pwb-row">
+                <button type="button" class="pwb-btn pwb-btn-primary" data-pwb-modal="save-and-apply">
+                    <i class="fa-solid fa-bolt"></i> 保存并立即启用
+                </button>
+                <button type="button" class="pwb-btn" data-pwb-modal="save-only">
+                    <i class="fa-solid fa-floppy-disk"></i> 仅保存
+                </button>
+                <button type="button" class="pwb-btn" data-pwb-modal="cancel-edit">取消</button>
+            </div>
+        </div>
+    `;
+}
+
+function renderPresetList(store, currentPersona) {
+    const activePreset = getActivePresetForCurrentPersona();
+    const myCount = getPresetsForScope(store, currentPersona, 'current').length;
+    const allCount = Object.keys(store.presets).length;
+
+    const q = modalState.search.trim().toLowerCase();
+    const list = getPresetsForScope(store, currentPersona, modalState.scope).filter(p => {
+        if (!q) return true;
+        const entryNames = (p.entries || []).map(e => `${e.comment} ${formatKeywords(e.key)}`).join(' ');
+        return `${p.roleName} ${p.name} ${p.note || ''} ${entryNames}`.toLowerCase().includes(q);
+    });
+
+    const batchBarHtml = modalState.batchMode
+        ? `
+            <div class="pwb-batch-bar">
+                <div class="pwb-row">
+                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="select-all">全选</button>
+                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="select-none">取消</button>
+                    <span>已选 <b>${modalState.selectedIds.size}</b> 个方案</span>
+                </div>
+                <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-danger" data-pwb-modal="batch-delete" ${modalState.selectedIds.size ? '' : 'disabled'}>
+                    <i class="fa-solid fa-trash"></i> 删除选中方案
+                </button>
+            </div>
+        `
+        : '';
+
+    const cardsHtml = list.length
+        ? list
+              .map(p => {
+                  const isCurrentPersona = presetMatchesPersona(p, currentPersona);
+                  const isActive = Boolean(activePreset && activePreset.id === p.id && isCurrentPersona);
+                  const checked = modalState.selectedIds.has(p.id) ? 'checked' : '';
+                  const eff = computeEffectiveEntries(p);
+                  const specials = (p.entries || []).filter(e => e.isSpecial);
+                  const baseLen = (p.baseContent || '').trim().length;
+
+                  const specialRowHtml =
+                      isActive && specials.length
+                          ? `
+                              <div class="pwb-special-quick">
+                                  <div class="pwb-row" style="justify-content: space-between;">
+                                      <span class="pwb-help-text">特殊条目手动开关（已开 ${eff.enabledSpecialCount}/${specials.length}）：</span>
+                                      ${
+                                          eff.enabledSpecialCount
+                                              ? `<button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="clear-active-specials">全关</button>`
+                                              : ''
+                                      }
+                                  </div>
+                                  <div class="pwb-special-pills">
+                                      ${specials
+                                          .map(entry => {
+                                              const on = Boolean(p.specialOverrides?.[entry.id]);
+                                              return `
+                                                  <label class="pwb-special-pill ${on ? 'pwb-special-on' : ''}">
+                                                      <input type="checkbox" data-pwb-modal-special="${escapeHtml(entry.id)}" ${on ? 'checked' : ''}>
+                                                      <span>${escapeHtml(entry.comment || '未命名特殊条目')}${entry.tag ? ` · ${escapeHtml(entry.tag)}` : ''}</span>
+                                                  </label>
+                                              `;
+                                          })
+                                          .join('')}
+                                  </div>
+                              </div>
+                          `
+                          : '';
+
+                  return `
+                      <div class="pwb-card ${isActive ? 'pwb-card-active' : ''}">
+                          <div class="pwb-card-top">
+                              <div class="pwb-card-title-wrap">
+                                  ${modalState.batchMode ? `<input type="checkbox" data-pwb-batch-id="${escapeHtml(p.id)}" ${checked}>` : ''}
+                                  ${modalState.scope === 'all' ? `<span class="pwb-badge">${escapeHtml(p.roleName)}</span>` : ''}
+                                  <span class="pwb-card-title">${escapeHtml(p.name)}</span>
+                                  ${isActive ? '<span class="pwb-badge pwb-badge-active">生效中</span>' : ''}
+                              </div>
+                              <div class="pwb-row">
+                                  ${
+                                      isCurrentPersona
+                                          ? `<button type="button" class="pwb-btn pwb-btn-sm pwb-btn-primary" data-pwb-preset-apply="${escapeHtml(p.id)}">
+                                                 <i class="fa-solid fa-rotate"></i> ${isActive ? '重新同步' : '切换启用'}
+                                             </button>`
+                                          : `<button type="button" class="pwb-btn pwb-btn-sm" data-pwb-preset-clone-here="${escapeHtml(p.id)}" title="复制一份到当前人设使用">
+                                                 <i class="fa-solid fa-copy"></i> 复制给当前人设
+                                             </button>`
+                                  }
+                                  <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-preset-edit="${escapeHtml(p.id)}">编辑</button>
+                                  <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-preset-dup="${escapeHtml(p.id)}" title="复制一份用来微调成新版本">复制</button>
+                                  <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-danger" data-pwb-preset-del="${escapeHtml(p.id)}">删除</button>
+                              </div>
+                          </div>
+                          ${p.note ? `<div class="pwb-card-note">${escapeHtml(p.note)}</div>` : ''}
+                          <div class="pwb-card-meta">
+                              <span class="pwb-badge">常驻 ${baseLen} 字</span>
+                              <span class="pwb-badge">世界书 ${eff.enabledCount} 启用 / ${eff.blockedCount} 拦截</span>
+                              ${eff.specialCount ? `<span class="pwb-badge pwb-badge-special">特殊 ${eff.enabledSpecialCount}/${eff.specialCount}</span>` : ''}
+                          </div>
+                          ${baseLen ? `<div class="pwb-preview-box">${escapeHtml(p.baseContent)}</div>` : ''}
+                          ${specialRowHtml}
+                      </div>
+                  `;
+              })
+              .join('')
+        : `
+            <div class="pwb-empty">
+                当前人设「<b>${escapeHtml(currentPersona.roleName)}</b>」还没有保存方案。<br>
+                点上方「<b>+ 新建方案</b>」即可直接读取当前人设框，把过往经历/秘密拆成专属世界书条目，随时一键切换多个版本。
+            </div>
+        `;
+
+    return `
+        <div class="pwb-toolbar">
+            <div class="pwb-row">
+                <button type="button" class="pwb-btn pwb-btn-primary" data-pwb-modal="new-preset">
+                    <i class="fa-solid fa-plus"></i> 新建方案
+                </button>
+                <div class="pwb-scope-seg" role="group" aria-label="方案范围">
+                    <button type="button" class="pwb-scope-btn ${modalState.scope === 'current' ? 'pwb-scope-active' : ''}" data-pwb-scope="current">
+                        仅当前人设 (${myCount})
+                    </button>
+                    <button type="button" class="pwb-scope-btn ${modalState.scope === 'all' ? 'pwb-scope-active' : ''}" data-pwb-scope="all">
+                        全部人设 (${allCount})
+                    </button>
+                </div>
+            </div>
+            <div class="pwb-row">
+                ${
+                    allCount > 2 || modalState.search
+                        ? `<input type="text" class="pwb-input" style="width: 170px;" data-pwb-filter="search" value="${escapeHtml(modalState.search)}" placeholder="搜索方案或条目...">`
+                        : ''
+                }
+                <button type="button" class="pwb-btn pwb-btn-sm ${modalState.batchMode ? 'pwb-btn-danger' : ''}" data-pwb-modal="toggle-batch" ${list.length ? '' : 'disabled'}>
+                    <i class="fa-solid fa-check-double"></i> ${modalState.batchMode ? '退出批量' : '批量删除'}
+                </button>
+            </div>
+        </div>
+        ${batchBarHtml}
+        <div class="pwb-card-list">${cardsHtml}</div>
     `;
 }
 
@@ -1221,32 +1522,27 @@ function renderModal() {
     }
 
     const store = getStore();
-    const roles = getAllRoleNames();
-
-    let tabBodyHtml = '';
-    if (modalState.tab === 'presets') {
-        tabBodyHtml = renderPresetsTab(store, roles);
-    } else if (modalState.tab === 'bases') {
-        tabBodyHtml = renderBasesTab(store, roles);
-    } else if (modalState.tab === 'bundles') {
-        tabBodyHtml = renderBundlesTab(store, roles);
-    }
+    const currentPersona = getCurrentPersonaInfo();
+    const bodyHtml = modalState.draftPreset
+        ? renderPresetEditor()
+        : renderPresetList(store, currentPersona);
 
     backdrop.innerHTML = `
-        <div class="pwb-modal" role="dialog" aria-modal="true" aria-label="人设世界书方案管理">
+        <div class="pwb-modal" role="dialog" aria-modal="true" aria-label="人设世界书方案">
             <div class="pwb-modal-header">
                 <div class="pwb-modal-title">
                     <i class="fa-solid fa-book-bookmark"></i>
-                    <span>人设世界书方案管理</span>
+                    <span>人设世界书方案</span>
+                    <span class="pwb-badge pwb-badge-active">当前人设：${escapeHtml(currentPersona.roleName)}</span>
                 </div>
                 <div class="pwb-row">
-                    <button type="button" class="pwb-btn pwb-btn-sm ${modalState.showSettings ? 'pwb-btn-primary' : ''}" data-pwb-modal="toggle-settings" title="展开/收起扩展与拦截设置">
+                    <button type="button" class="pwb-btn pwb-btn-sm ${modalState.showSettings ? 'pwb-btn-primary' : ''}" data-pwb-modal="toggle-settings" title="展开/收起扩展选项">
                         <i class="fa-solid fa-gear"></i> 选项
                     </button>
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="export-json" title="导出全部方案为 JSON 备份">
+                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="export-json" title="导出全部方案 JSON 备份">
                         <i class="fa-solid fa-download"></i> 导出
                     </button>
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="import-json" title="从 JSON 导入方案并合并">
+                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="import-json" title="从 JSON 导入方案">
                         <i class="fa-solid fa-upload"></i> 导入
                     </button>
                     <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="close" aria-label="关闭">
@@ -1255,687 +1551,29 @@ function renderModal() {
                 </div>
             </div>
 
-            <div class="pwb-tabs">
-                <button type="button" class="pwb-tab ${modalState.tab === 'presets' ? 'pwb-tab-active' : ''}" data-pwb-tab="presets">
-                    方案与切换 (${Object.keys(store.presets).length})
-                </button>
-                <button type="button" class="pwb-tab ${modalState.tab === 'bases' ? 'pwb-tab-active' : ''}" data-pwb-tab="bases">
-                    常驻词条库 (${Object.keys(store.baseProfiles).length})
-                </button>
-                <button type="button" class="pwb-tab ${modalState.tab === 'bundles' ? 'pwb-tab-active' : ''}" data-pwb-tab="bundles">
-                    世界书条目集 (${Object.keys(store.loreBundles).length})
-                </button>
-            </div>
-
             <div class="pwb-modal-body">
                 ${modalState.showSettings ? renderSettingsPanel(store) : ''}
-                ${tabBodyHtml}
+                ${bodyHtml}
             </div>
         </div>
     `;
 }
 
-function renderFilterBar(roles, placeholder) {
-    const roleOptions = [
-        `<option value="__ALL__" ${modalState.roleFilter === '__ALL__' ? 'selected' : ''}>全部角色</option>`,
-        ...roles.map(r => `<option value="${escapeHtml(r)}" ${modalState.roleFilter === r ? 'selected' : ''}>${escapeHtml(r)}</option>`),
-    ].join('');
-
-    return `
-        <div class="pwb-toolbar">
-            <div style="flex: 0 1 180px; min-width: 120px;">
-                <select class="pwb-select" data-pwb-filter="role">${roleOptions}</select>
-            </div>
-            <div class="pwb-grow">
-                <input type="text" class="pwb-input" data-pwb-filter="search" value="${escapeHtml(modalState.search)}" placeholder="${escapeHtml(placeholder)}">
-            </div>
-            <button type="button" class="pwb-btn ${modalState.batchMode ? 'pwb-btn-danger' : ''}" data-pwb-modal="toggle-batch">
-                <i class="fa-solid fa-check-double"></i> ${modalState.batchMode ? '退出批量' : '批量管理'}
-            </button>
-        </div>
-    `;
-}
-
-function renderActiveSpecialSection(store, activePreset) {
-    if (!activePreset) return '';
-    const bundle = store.loreBundles[activePreset.loreBundleId];
-    const specials = (bundle?.entries || []).filter(e => e.isSpecial);
-    if (!specials.length) return '';
-
-    const sq = modalState.specialSearch.trim().toLowerCase();
-    const filtered = specials.filter(
-        e => !sq || `${e.comment} ${e.tag} ${formatKeywords(e.key)}`.toLowerCase().includes(sq)
-    );
-    const enabledCnt = specials.filter(e => Boolean(activePreset.specialOverrides?.[e.id])).length;
-
-    return `
-        <div class="pwb-form-box">
-            <div class="pwb-card-top">
-                <div class="pwb-card-title-wrap">
-                    <span class="pwb-card-title">当前方案「${escapeHtml(activePreset.name)}」特殊条目手动开关</span>
-                    <span class="pwb-badge pwb-badge-special">已开 ${enabledCnt} / ${specials.length}</span>
-                </div>
-                <div class="pwb-row">
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="clear-active-specials" ${enabledCnt ? '' : 'disabled'}>
-                        全部关闭
-                    </button>
-                </div>
-            </div>
-            ${
-                specials.length > 5
-                    ? `<input type="text" class="pwb-input" data-pwb-filter="special-search" value="${escapeHtml(modalState.specialSearch)}" placeholder="筛选当前方案的特殊条目...">`
-                    : ''
-            }
-            <div class="pwb-special-pills">
-                ${
-                    filtered.length
-                        ? filtered
-                              .map(entry => {
-                                  const on = Boolean(activePreset.specialOverrides?.[entry.id]);
-                                  return `
-                                      <label class="pwb-special-pill ${on ? 'pwb-special-on' : ''}">
-                                          <input type="checkbox" data-pwb-modal-special="${escapeHtml(entry.id)}" ${on ? 'checked' : ''}>
-                                          <span>${escapeHtml(entry.comment || '未命名特殊条目')}${entry.tag ? ` · ${escapeHtml(entry.tag)}` : ''}</span>
-                                      </label>
-                                  `;
-                              })
-                              .join('')
-                        : '<span class="pwb-help-text">没有匹配的特殊条目。</span>'
-                }
-            </div>
-        </div>
-    `;
-}
-
-function renderPresetsTab(store, roles) {
-    const activePreset = getActivePresetForCurrentPersona();
-    const bases = Object.values(store.baseProfiles);
-    const bundles = Object.values(store.loreBundles);
-
-    let editorHtml = '';
-    if (modalState.draftPreset) {
-        const dp = modalState.draftPreset;
-        const baseOpts = bases
-            .map(b => `<option value="${escapeHtml(b.id)}" ${dp.baseProfileId === b.id ? 'selected' : ''}>[${escapeHtml(b.roleName)}] ${escapeHtml(b.title)}</option>`)
-            .join('');
-        const bundleOpts = bundles
-            .map(l => `<option value="${escapeHtml(l.id)}" ${dp.loreBundleId === l.id ? 'selected' : ''}>[${escapeHtml(l.roleName)}] ${escapeHtml(l.title)} (${l.entries.length}条)</option>`)
-            .join('');
-
-        editorHtml = `
-            <div class="pwb-form-box">
-                <div class="pwb-card-title">${modalState.editingPresetId ? '编辑方案' : '新建组合方案'}</div>
-                <div class="pwb-grid-2">
-                    <div class="pwb-field">
-                        <label>角色归属（同名角色不同阶段可归在一组）</label>
-                        <input type="text" class="pwb-input" data-pwb-draft-preset="roleName" value="${escapeHtml(dp.roleName || '')}" placeholder="例如：远坂凛 / 爱丽丝">
-                    </div>
-                    <div class="pwb-field">
-                        <label>方案 / 阶段名称</label>
-                        <input type="text" class="pwb-input" data-pwb-draft-preset="name" value="${escapeHtml(dp.name || '')}" placeholder="例如：幼年线 / 成年线 / 现代AU">
-                    </div>
-                </div>
-                <div class="pwb-field">
-                    <label>方案备注</label>
-                    <input type="text" class="pwb-input" data-pwb-draft-preset="note" value="${escapeHtml(dp.note || '')}" placeholder="例如：切到本方案时自动拦截其他阶段条目">
-                </div>
-                <div class="pwb-grid-2">
-                    <div class="pwb-field">
-                        <label>绑定常驻词条（写入原生笑脸人设框）</label>
-                        <select class="pwb-select" data-pwb-draft-preset="baseProfileId">
-                            <option value="">-- 不修改常驻词条 --</option>
-                            ${baseOpts}
-                        </select>
-                    </div>
-                    <div class="pwb-field">
-                        <label>绑定世界书条目集（整套同步激活）</label>
-                        <select class="pwb-select" data-pwb-draft-preset="loreBundleId">
-                            <option value="">-- 不绑定世界书 --</option>
-                            ${bundleOpts}
-                        </select>
-                    </div>
-                </div>
-                <div class="pwb-row">
-                    <button type="button" class="pwb-btn pwb-btn-primary" data-pwb-modal="save-preset">
-                        <i class="fa-solid fa-floppy-disk"></i> 保存方案
-                    </button>
-                    <button type="button" class="pwb-btn" data-pwb-modal="save-and-apply-preset">
-                        <i class="fa-solid fa-bolt"></i> 保存并立即整套启用
-                    </button>
-                    <button type="button" class="pwb-btn" data-pwb-modal="cancel-edit">取消</button>
-                </div>
-            </div>
-        `;
-    }
-
-    const q = modalState.search.trim().toLowerCase();
-    const list = Object.values(store.presets)
-        .filter(p => modalState.roleFilter === '__ALL__' || p.roleName === modalState.roleFilter)
-        .filter(p => !q || `${p.roleName} ${p.name} ${p.note || ''}`.toLowerCase().includes(q))
-        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-
-    const batchBarHtml = modalState.batchMode
-        ? `
-            <div class="pwb-batch-bar">
-                <div class="pwb-row">
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="select-all">全选当前列表</button>
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="select-none">取消全选</button>
-                    <span>已选 <b>${modalState.selectedIds.size}</b> 项</span>
-                </div>
-                <div class="pwb-row">
-                    <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-danger" data-pwb-modal="batch-delete-presets-only" ${modalState.selectedIds.size ? '' : 'disabled'}>
-                        <i class="fa-solid fa-trash"></i> 仅删方案（保留词条素材）
-                    </button>
-                    <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-danger" data-pwb-modal="batch-delete-presets-clean" ${modalState.selectedIds.size ? '' : 'disabled'}>
-                        <i class="fa-solid fa-broom"></i> 删方案并清理孤立词条
-                    </button>
-                </div>
-            </div>
-        `
-        : '';
-
-    const cardsHtml = list.length
-        ? list
-              .map(p => {
-                  const base = store.baseProfiles[p.baseProfileId];
-                  const bundle = store.loreBundles[p.loreBundleId];
-                  const isActive = activePreset && activePreset.id === p.id;
-                  const checked = modalState.selectedIds.has(p.id) ? 'checked' : '';
-                  const eff = computeEffectiveEntries(p, bundle);
-
-                  return `
-                      <div class="pwb-card ${isActive ? 'pwb-card-active' : ''}">
-                          <div class="pwb-card-top">
-                              <div class="pwb-card-title-wrap">
-                                  ${modalState.batchMode ? `<input type="checkbox" data-pwb-batch-id="${escapeHtml(p.id)}" ${checked}>` : ''}
-                                  <span class="pwb-badge">${escapeHtml(p.roleName)}</span>
-                                  <span class="pwb-card-title">${escapeHtml(p.name)}</span>
-                                  ${isActive ? '<span class="pwb-badge pwb-badge-active">当前生效</span>' : ''}
-                              </div>
-                              <div class="pwb-row">
-                                  <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-primary" data-pwb-preset-apply="${escapeHtml(p.id)}">
-                                      <i class="fa-solid fa-rotate"></i> 整套启用
-                                  </button>
-                                  <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-preset-edit="${escapeHtml(p.id)}">编辑</button>
-                                  <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-preset-dup="${escapeHtml(p.id)}">复制</button>
-                                  <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-danger" data-pwb-preset-del="${escapeHtml(p.id)}">删除</button>
-                              </div>
-                          </div>
-                          ${p.note ? `<div class="pwb-card-note">备注：${escapeHtml(p.note)}</div>` : ''}
-                          <div class="pwb-card-meta">
-                              <span class="pwb-badge">常驻：${escapeHtml(base ? base.title : '未绑定')}</span>
-                              <span class="pwb-badge">世界书：${escapeHtml(bundle ? `${bundle.title}（启用 ${eff.enabledCount} / 拦截 ${eff.blockedCount}）` : '未绑定')}</span>
-                              ${eff.specialCount ? `<span class="pwb-badge pwb-badge-special">特殊 ${eff.enabledSpecialCount}/${eff.specialCount}</span>` : ''}
-                          </div>
-                      </div>
-                  `;
-              })
-              .join('')
-        : '<div class="pwb-empty">还没有匹配的方案。点击上方「新建组合方案」或「从当前原生人设框一键建套」开始。</div>';
-
-    return `
-        ${renderActiveSpecialSection(store, activePreset)}
-        ${renderFilterBar(roles, '搜索方案名、角色名或备注...')}
-        <div class="pwb-row">
-            <button type="button" class="pwb-btn pwb-btn-primary" data-pwb-modal="new-preset">
-                <i class="fa-solid fa-plus"></i> 新建组合方案
-            </button>
-            <button type="button" class="pwb-btn" data-pwb-modal="quick-capture-full">
-                <i class="fa-solid fa-wand-magic-sparkles"></i> 从当前原生人设框一键建套
-            </button>
-        </div>
-        ${editorHtml}
-        ${batchBarHtml}
-        <div class="pwb-card-list">${cardsHtml}</div>
-    `;
-}
-
-function renderBasesTab(store, roles) {
-    let editorHtml = '';
-    if (modalState.draftBase) {
-        const db = modalState.draftBase;
-        editorHtml = `
-            <div class="pwb-form-box">
-                <div class="pwb-card-title">${modalState.editingBaseId ? '编辑常驻词条' : '新建常驻词条'}</div>
-                <div class="pwb-grid-2">
-                    <div class="pwb-field">
-                        <label>角色归属</label>
-                        <input type="text" class="pwb-input" data-pwb-draft-base="roleName" value="${escapeHtml(db.roleName || '')}">
-                    </div>
-                    <div class="pwb-field">
-                        <label>常驻版本名称</label>
-                        <input type="text" class="pwb-input" data-pwb-draft-base="title" value="${escapeHtml(db.title || '')}" placeholder="例如：常服版 / 十年后版">
-                    </div>
-                </div>
-                <div class="pwb-field">
-                    <label>常驻正文内容（每轮对 AI 可见，同步至原生笑脸人设描述框）</label>
-                    <textarea class="pwb-textarea" rows="6" data-pwb-draft-base="content" placeholder="填写外貌、基础性格、公开身份等常驻设定...">${escapeHtml(db.content || '')}</textarea>
-                </div>
-                <div class="pwb-row">
-                    <button type="button" class="pwb-btn pwb-btn-primary" data-pwb-modal="save-base">
-                        <i class="fa-solid fa-floppy-disk"></i> 保存常驻词条
-                    </button>
-                    <button type="button" class="pwb-btn" data-pwb-modal="fill-base-from-native">
-                        <i class="fa-solid fa-file-import"></i> 读取当前原生人设框内容
-                    </button>
-                    <button type="button" class="pwb-btn" data-pwb-modal="cancel-edit">取消</button>
-                </div>
-            </div>
-        `;
-    }
-
-    const q = modalState.search.trim().toLowerCase();
-    const list = Object.values(store.baseProfiles)
-        .filter(b => modalState.roleFilter === '__ALL__' || b.roleName === modalState.roleFilter)
-        .filter(b => !q || `${b.roleName} ${b.title} ${b.content || ''}`.toLowerCase().includes(q))
-        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-
-    const batchBarHtml = modalState.batchMode
-        ? `
-            <div class="pwb-batch-bar">
-                <div class="pwb-row">
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="select-all">全选</button>
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="select-none">取消</button>
-                    <span>已选 <b>${modalState.selectedIds.size}</b> 项</span>
-                </div>
-                <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-danger" data-pwb-modal="batch-delete-bases" ${modalState.selectedIds.size ? '' : 'disabled'}>
-                    <i class="fa-solid fa-trash"></i> 批量删除选中常驻
-                </button>
-            </div>
-        `
-        : '';
-
-    const cardsHtml = list.length
-        ? list
-              .map(b => {
-                  const refs = countBaseReferences(b.id);
-                  const checked = modalState.selectedIds.has(b.id) ? 'checked' : '';
-                  return `
-                      <div class="pwb-card">
-                          <div class="pwb-card-top">
-                              <div class="pwb-card-title-wrap">
-                                  ${modalState.batchMode ? `<input type="checkbox" data-pwb-batch-id="${escapeHtml(b.id)}" ${checked}>` : ''}
-                                  <span class="pwb-badge">${escapeHtml(b.roleName)}</span>
-                                  <span class="pwb-card-title">${escapeHtml(b.title)}</span>
-                                  <span class="pwb-badge">被 ${refs.length} 个方案引用</span>
-                              </div>
-                              <div class="pwb-row">
-                                  <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-base-edit="${escapeHtml(b.id)}">编辑</button>
-                                  <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-base-dup="${escapeHtml(b.id)}">复制</button>
-                                  <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-danger" data-pwb-base-del="${escapeHtml(b.id)}">删除</button>
-                              </div>
-                          </div>
-                          <div class="pwb-preview-box">${escapeHtml(b.content || '（空内容）')}</div>
-                      </div>
-                  `;
-              })
-              .join('')
-        : '<div class="pwb-empty">暂无常驻词条。</div>';
-
-    return `
-        ${renderFilterBar(roles, '搜索常驻词条标题或正文...')}
-        <div class="pwb-row">
-            <button type="button" class="pwb-btn pwb-btn-primary" data-pwb-modal="new-base">
-                <i class="fa-solid fa-plus"></i> 新建常驻词条
-            </button>
-        </div>
-        ${editorHtml}
-        ${batchBarHtml}
-        <div class="pwb-card-list">${cardsHtml}</div>
-    `;
-}
-
-function renderTriStateOptions(val) {
-    const strVal = val === true ? 'true' : val === false ? 'false' : 'null';
-    return TRI_STATE_OPTIONS.map(
-        opt => `<option value="${opt.value}" ${strVal === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
-    ).join('');
-}
-
-function renderBundlesTab(store, roles) {
-    let editorHtml = '';
-    if (modalState.draftBundle) {
-        const dl = modalState.draftBundle;
-        const wbOpts = [
-            '<option value="">-- 选择酒馆现有世界书导入条目 --</option>',
-            ...modalState.availableWorldBooks.map(
-                name => `<option value="${escapeHtml(name)}" ${modalState.importWorldBookName === name ? 'selected' : ''}>${escapeHtml(name)}</option>`
-            ),
-        ].join('');
-
-        const entriesHtml = (dl.entries || [])
-            .map((rawEntry, idx) => {
-                const entry = normalizeEntry(rawEntry);
-                const posOptions = POSITION_OPTIONS.map(
-                    opt => `<option value="${opt.value}" ${Number(entry.position) === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
-                ).join('');
-                const logicOptions = SELECTIVE_LOGIC_OPTIONS.map(
-                    opt => `<option value="${opt.value}" ${Number(entry.selectiveLogic) === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
-                ).join('');
-                const roleOptions = DEPTH_ROLE_OPTIONS.map(
-                    opt => `<option value="${opt.value}" ${Number(entry.role) === opt.value ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
-                ).join('');
-
-                return `
-                    <div class="pwb-entry-card" data-pwb-entry-idx="${idx}">
-                        <div class="pwb-card-top">
-                            <div class="pwb-card-title-wrap">
-                                <label class="pwb-checkbox-label" title="${entry.isSpecial ? '已标记为特殊条目：由方案快捷开关手动决定是否启用' : '控制该条目在当前条目集中是否默认启用'}">
-                                    <input type="checkbox" data-pwb-entry-field="enabled" data-idx="${idx}" ${entry.disable ? '' : 'checked'} ${entry.isSpecial ? 'disabled' : ''}>
-                                    <span>${entry.isSpecial ? '手动控制' : '启用'}</span>
-                                </label>
-                                <label class="pwb-checkbox-label" title="勾选后该条目默认拦截，需在方案页手动勾选开启">
-                                    <input type="checkbox" data-pwb-entry-field="isSpecial" data-idx="${idx}" ${entry.isSpecial ? 'checked' : ''}>
-                                    <span>标为特殊</span>
-                                </label>
-                                <span class="pwb-badge ${entry.constant ? 'pwb-badge-blue' : 'pwb-badge-green'}">
-                                    ${entry.constant ? '🔵 蓝灯常驻' : '🟢 绿灯触发'}
-                                </span>
-                                ${entry.isSpecial ? '<span class="pwb-badge pwb-badge-special">特殊/手动</span>' : ''}
-                                <span class="pwb-card-title">条目 #${idx + 1}</span>
-                            </div>
-                            <div class="pwb-row">
-                                <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-entry-toggle-const="${idx}">
-                                    切${entry.constant ? '绿灯' : '蓝灯'}
-                                </button>
-                                <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-entry-dup="${idx}">复制</button>
-                                <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-danger" data-pwb-entry-del="${idx}">删除</button>
-                            </div>
-                        </div>
-
-                        <div class="pwb-grid-3">
-                            <div class="pwb-field">
-                                <label>条目标题 / 备注</label>
-                                <input type="text" class="pwb-input" data-pwb-entry-field="comment" data-idx="${idx}" value="${escapeHtml(entry.comment || '')}" placeholder="例如：隐藏身世 / 特殊武装">
-                            </div>
-                            <div class="pwb-field">
-                                <label>触发关键词（逗号分隔，蓝灯可留空）</label>
-                                <input type="text" class="pwb-input" data-pwb-entry-field="key" data-idx="${idx}" value="${escapeHtml(formatKeywords(entry.key))}" placeholder="例如：过去, 童年, 家族">
-                            </div>
-                            <div class="pwb-field">
-                                <label>标签 / 分组（可选）</label>
-                                <input type="text" class="pwb-input" data-pwb-entry-field="tag" data-idx="${idx}" value="${escapeHtml(entry.tag || '')}" placeholder="例如：主线 / 隐藏 / 联动">
-                            </div>
-                        </div>
-
-                        <div class="pwb-field">
-                            <label>条目正文</label>
-                            <textarea class="pwb-textarea" rows="4" data-pwb-entry-field="content" data-idx="${idx}" placeholder="填写仅在启用/触发时才注入给 AI 的经历、秘密或阶段设定...">${escapeHtml(entry.content || '')}</textarea>
-                        </div>
-
-                        <details class="pwb-entry-advanced">
-                            <summary>世界书高级参数（位置 / 深度 / 顺序 / 概率 / 扫描 / 黏性 / 递归，与原生世界书对齐）</summary>
-                            <div class="pwb-grid-3" style="margin-top: 8px;">
-                                <div class="pwb-field">
-                                    <label>插入位置</label>
-                                    <select class="pwb-select" data-pwb-entry-field="position" data-idx="${idx}">${posOptions}</select>
-                                </div>
-                                <div class="pwb-field">
-                                    <label>顺序 (Order)</label>
-                                    <input type="number" class="pwb-input" data-pwb-entry-field="order" data-idx="${idx}" value="${Number(entry.order ?? 100)}">
-                                </div>
-                                <div class="pwb-field">
-                                    <label>触发概率 (%)</label>
-                                    <input type="number" min="0" max="100" class="pwb-input" data-pwb-entry-field="probability" data-idx="${idx}" value="${Number(entry.probability ?? 100)}">
-                                </div>
-                            </div>
-                            <div class="pwb-grid-3" style="margin-top: 6px;">
-                                <div class="pwb-field">
-                                    <label>@D 插入深度</label>
-                                    <input type="number" min="0" class="pwb-input" data-pwb-entry-field="depth" data-idx="${idx}" value="${Number(entry.depth ?? 4)}">
-                                </div>
-                                <div class="pwb-field">
-                                    <label>@D 插入角色</label>
-                                    <select class="pwb-select" data-pwb-entry-field="role" data-idx="${idx}">${roleOptions}</select>
-                                </div>
-                                <div class="pwb-field">
-                                    <label>次关键词逻辑</label>
-                                    <select class="pwb-select" data-pwb-entry-field="selectiveLogic" data-idx="${idx}">${logicOptions}</select>
-                                </div>
-                            </div>
-                            <div class="pwb-grid-3" style="margin-top: 6px;">
-                                <div class="pwb-field">
-                                    <label>扫描深度（留空跟随全局）</label>
-                                    <input type="number" min="0" class="pwb-input" data-pwb-entry-field="scanDepth" data-idx="${idx}" value="${entry.scanDepth === null ? '' : Number(entry.scanDepth)}" placeholder="全局默认">
-                                </div>
-                                <div class="pwb-field">
-                                    <label>区分大小写</label>
-                                    <select class="pwb-select" data-pwb-entry-field="caseSensitive" data-idx="${idx}">${renderTriStateOptions(entry.caseSensitive)}</select>
-                                </div>
-                                <div class="pwb-field">
-                                    <label>全词匹配</label>
-                                    <select class="pwb-select" data-pwb-entry-field="matchWholeWords" data-idx="${idx}">${renderTriStateOptions(entry.matchWholeWords)}</select>
-                                </div>
-                            </div>
-                            <div class="pwb-grid-3" style="margin-top: 6px;">
-                                <div class="pwb-field">
-                                    <label>黏性 (Sticky 轮数)</label>
-                                    <input type="number" min="0" class="pwb-input" data-pwb-entry-field="sticky" data-idx="${idx}" value="${Number(entry.sticky ?? 0)}">
-                                </div>
-                                <div class="pwb-field">
-                                    <label>冷却 (Cooldown 轮数)</label>
-                                    <input type="number" min="0" class="pwb-input" data-pwb-entry-field="cooldown" data-idx="${idx}" value="${Number(entry.cooldown ?? 0)}">
-                                </div>
-                                <div class="pwb-field">
-                                    <label>延迟 (Delay 轮数)</label>
-                                    <input type="number" min="0" class="pwb-input" data-pwb-entry-field="delay" data-idx="${idx}" value="${Number(entry.delay ?? 0)}">
-                                </div>
-                            </div>
-                            <div class="pwb-field" style="margin-top: 6px;">
-                                <label>次关键词（可选，逗号分隔）</label>
-                                <input type="text" class="pwb-input" data-pwb-entry-field="keysecondary" data-idx="${idx}" value="${escapeHtml(formatKeywords(entry.keysecondary))}" placeholder="留空表示不启用次关键词过滤">
-                            </div>
-                            <div class="pwb-row" style="margin-top: 8px;">
-                                <label class="pwb-checkbox-label">
-                                    <input type="checkbox" data-pwb-entry-field="useProbability" data-idx="${idx}" ${entry.useProbability !== false ? 'checked' : ''}>
-                                    <span>启用概率判定</span>
-                                </label>
-                                <label class="pwb-checkbox-label">
-                                    <input type="checkbox" data-pwb-entry-field="excludeRecursion" data-idx="${idx}" ${entry.excludeRecursion ? 'checked' : ''}>
-                                    <span>不可被递归触发</span>
-                                </label>
-                                <label class="pwb-checkbox-label">
-                                    <input type="checkbox" data-pwb-entry-field="preventRecursion" data-idx="${idx}" ${entry.preventRecursion ? 'checked' : ''}>
-                                    <span>防止继续递归</span>
-                                </label>
-                                <label class="pwb-checkbox-label">
-                                    <input type="checkbox" data-pwb-entry-field="delayUntilRecursion" data-idx="${idx}" ${entry.delayUntilRecursion ? 'checked' : ''}>
-                                    <span>仅在递归时触发</span>
-                                </label>
-                            </div>
-                        </details>
-                    </div>
-                `;
-            })
-            .join('');
-
-        editorHtml = `
-            <div class="pwb-form-box">
-                <div class="pwb-card-title">${modalState.editingBundleId ? '编辑世界书条目集' : '新建世界书条目集'}</div>
-                <div class="pwb-grid-2">
-                    <div class="pwb-field">
-                        <label>角色归属</label>
-                        <input type="text" class="pwb-input" data-pwb-draft-bundle="roleName" value="${escapeHtml(dl.roleName || '')}">
-                    </div>
-                    <div class="pwb-field">
-                        <label>条目集名称</label>
-                        <input type="text" class="pwb-input" data-pwb-draft-bundle="title" value="${escapeHtml(dl.title || '')}" placeholder="例如：阶段一设定 / 平行世界线">
-                    </div>
-                </div>
-
-                <div class="pwb-import-bar">
-                    <div class="pwb-grow">
-                        <select class="pwb-select" data-pwb-import-wb="select" aria-label="选择酒馆现有世界书">${wbOpts}</select>
-                    </div>
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="import-from-native-wb" ${modalState.importWorldBookName ? '' : 'disabled'}>
-                        <i class="fa-solid fa-file-import"></i> 导入其全部条目
-                    </button>
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="refresh-native-wbs" title="刷新酒馆世界书列表">
-                        <i class="fa-solid fa-arrows-rotate"></i>
-                    </button>
-                </div>
-
-                <div class="pwb-row">
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="add-bundle-entry">
-                        <i class="fa-solid fa-plus"></i> 添加世界书条目
-                    </button>
-                    <span class="pwb-help-text">共 ${(dl.entries || []).length} 条（默认绿灯触发 + 防递归；勾「标为特殊」则默认拦截、在方案页手动开关）</span>
-                </div>
-
-                <div class="pwb-card-list">
-                    ${entriesHtml || '<div class="pwb-empty">还没有条目，点击上方「添加世界书条目」或从现有世界书导入。</div>'}
-                </div>
-
-                <div class="pwb-row">
-                    <button type="button" class="pwb-btn pwb-btn-primary" data-pwb-modal="save-bundle">
-                        <i class="fa-solid fa-floppy-disk"></i> 保存世界书条目集
-                    </button>
-                    <button type="button" class="pwb-btn" data-pwb-modal="cancel-edit">取消</button>
-                </div>
-            </div>
-        `;
-    }
-
-    const q = modalState.search.trim().toLowerCase();
-    const list = Object.values(store.loreBundles)
-        .filter(l => modalState.roleFilter === '__ALL__' || l.roleName === modalState.roleFilter)
-        .filter(
-            l =>
-                !q ||
-                `${l.roleName} ${l.title} ${(l.entries || []).map(e => `${e.comment} ${e.tag || ''} ${formatKeywords(e.key)}`).join(' ')}`
-                    .toLowerCase()
-                    .includes(q)
-        )
-        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-
-    const batchBarHtml = modalState.batchMode
-        ? `
-            <div class="pwb-batch-bar">
-                <div class="pwb-row">
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="select-all">全选</button>
-                    <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-modal="select-none">取消</button>
-                    <span>已选 <b>${modalState.selectedIds.size}</b> 项</span>
-                </div>
-                <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-danger" data-pwb-modal="batch-delete-bundles" ${modalState.selectedIds.size ? '' : 'disabled'}>
-                    <i class="fa-solid fa-trash"></i> 批量删除选中条目集
-                </button>
-            </div>
-        `
-        : '';
-
-    const cardsHtml = list.length
-        ? list
-              .map(l => {
-                  const refs = countBundleReferences(l.id);
-                  const checked = modalState.selectedIds.has(l.id) ? 'checked' : '';
-                  const entries = l.entries || [];
-                  const specialCnt = entries.filter(e => e.isSpecial).length;
-                  const normalEnabledCnt = entries.filter(e => !e.isSpecial && !e.disable).length;
-                  const tags = entries
-                      .slice(0, 5)
-                      .map(
-                          e =>
-                              `<span class="pwb-badge ${e.isSpecial ? 'pwb-badge-special' : e.constant ? 'pwb-badge-blue' : 'pwb-badge-green'}">${escapeHtml(e.comment || '未命名条目')}</span>`
-                      )
-                      .join('');
-
-                  return `
-                      <div class="pwb-card">
-                          <div class="pwb-card-top">
-                              <div class="pwb-card-title-wrap">
-                                  ${modalState.batchMode ? `<input type="checkbox" data-pwb-batch-id="${escapeHtml(l.id)}" ${checked}>` : ''}
-                                  <span class="pwb-badge">${escapeHtml(l.roleName)}</span>
-                                  <span class="pwb-card-title">${escapeHtml(l.title)}</span>
-                                  <span class="pwb-badge">常规启用 ${normalEnabledCnt} 条</span>
-                                  ${specialCnt ? `<span class="pwb-badge pwb-badge-special">特殊 ${specialCnt} 条</span>` : ''}
-                                  <span class="pwb-badge">被 ${refs.length} 个方案引用</span>
-                              </div>
-                              <div class="pwb-row">
-                                  <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-bundle-edit="${escapeHtml(l.id)}">编辑条目</button>
-                                  <button type="button" class="pwb-btn pwb-btn-sm" data-pwb-bundle-dup="${escapeHtml(l.id)}">复制</button>
-                                  <button type="button" class="pwb-btn pwb-btn-sm pwb-btn-danger" data-pwb-bundle-del="${escapeHtml(l.id)}">删除</button>
-                              </div>
-                          </div>
-                          <div class="pwb-card-meta">${tags || '<span class="pwb-help-text">暂无条目</span>'}</div>
-                      </div>
-                  `;
-              })
-              .join('')
-        : '<div class="pwb-empty">暂无世界书条目集。</div>';
-
-    return `
-        ${renderFilterBar(roles, '搜索条目集名称、条目标题、标签或关键词...')}
-        <div class="pwb-row">
-            <button type="button" class="pwb-btn pwb-btn-primary" data-pwb-modal="new-bundle">
-                <i class="fa-solid fa-plus"></i> 新建世界书条目集
-            </button>
-        </div>
-        ${editorHtml}
-        ${batchBarHtml}
-        <div class="pwb-card-list">${cardsHtml}</div>
-    `;
-}
-
-function getVisibleIdsInCurrentTab() {
+function deletePresets(ids) {
     const store = getStore();
-    const q = modalState.search.trim().toLowerCase();
-    if (modalState.tab === 'presets') {
-        return Object.values(store.presets)
-            .filter(p => modalState.roleFilter === '__ALL__' || p.roleName === modalState.roleFilter)
-            .filter(p => !q || `${p.roleName} ${p.name} ${p.note || ''}`.toLowerCase().includes(q))
-            .map(p => p.id);
-    }
-    if (modalState.tab === 'bases') {
-        return Object.values(store.baseProfiles)
-            .filter(b => modalState.roleFilter === '__ALL__' || b.roleName === modalState.roleFilter)
-            .filter(b => !q || `${b.roleName} ${b.title} ${b.content || ''}`.toLowerCase().includes(q))
-            .map(b => b.id);
-    }
-    return Object.values(store.loreBundles)
-        .filter(l => modalState.roleFilter === '__ALL__' || l.roleName === modalState.roleFilter)
-        .filter(l => !q || `${l.roleName} ${l.title}`.toLowerCase().includes(q))
-        .map(l => l.id);
-}
-
-function deletePresets(ids, cleanOrphans = false) {
-    const store = getStore();
-    const candidateBaseIds = new Set();
-    const candidateBundleIds = new Set();
-
     ids.forEach(id => {
-        const p = store.presets[id];
-        if (!p) return;
-        if (p.baseProfileId) candidateBaseIds.add(p.baseProfileId);
-        if (p.loreBundleId) candidateBundleIds.add(p.loreBundleId);
         delete store.presets[id];
-        if (store.activePresetId === id) store.activePresetId = null;
         Object.keys(store.activePresetByPersona).forEach(k => {
             if (store.activePresetByPersona[k] === id) delete store.activePresetByPersona[k];
         });
     });
-
-    let cleanedCount = 0;
-    if (cleanOrphans) {
-        candidateBaseIds.forEach(bid => {
-            if (store.baseProfiles[bid] && countBaseReferences(bid).length === 0) {
-                delete store.baseProfiles[bid];
-                cleanedCount++;
-            }
-        });
-        candidateBundleIds.forEach(lid => {
-            if (store.loreBundles[lid] && countBundleReferences(lid).length === 0) {
-                delete store.loreBundles[lid];
-                cleanedCount++;
-            }
-        });
-    }
 
     saveStore();
     renderInlinePanel();
     updatePersonaControlButton();
     renderModal();
     notifyPersonaUpdated();
-    notify('success', `已删除 ${ids.length} 个方案${cleanOrphans ? `，并清理了 ${cleanedCount} 个未被引用的孤立词条/条目集` : ''}`);
+    notify('success', `已删除 ${ids.length} 个方案`);
 }
 
 function exportStoreJson() {
@@ -1943,8 +1581,6 @@ function exportStoreJson() {
     const payload = {
         exportedAt: new Date().toISOString(),
         schemaVersion: SCHEMA_VERSION,
-        baseProfiles: store.baseProfiles,
-        loreBundles: store.loreBundles,
         presets: store.presets,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -1968,43 +1604,21 @@ function importStoreJson() {
             const text = await file.text();
             const data = JSON.parse(text);
             const store = getStore();
+            const normalizedImport = normalizeStore(cloneData(data));
             let added = 0;
 
-            if (data.baseProfiles && typeof data.baseProfiles === 'object') {
-                Object.entries(data.baseProfiles).forEach(([k, v]) => {
-                    if (v && typeof v === 'object') {
-                        store.baseProfiles[k] = v;
-                        added++;
-                    }
-                });
-            }
-            if (data.loreBundles && typeof data.loreBundles === 'object') {
-                Object.entries(data.loreBundles).forEach(([k, v]) => {
-                    if (v && typeof v === 'object') {
-                        store.loreBundles[k] = {
-                            ...v,
-                            entries: Array.isArray(v.entries) ? v.entries.map(e => normalizeEntry(e)) : [],
-                        };
-                        added++;
-                    }
-                });
-            }
-            if (data.presets && typeof data.presets === 'object') {
-                Object.entries(data.presets).forEach(([k, v]) => {
-                    if (v && typeof v === 'object') {
-                        store.presets[k] = {
-                            specialOverrides: {},
-                            ...v,
-                        };
-                        added++;
-                    }
-                });
-            }
+            Object.entries(normalizedImport.presets || {}).forEach(([k, v]) => {
+                if (v && typeof v === 'object') {
+                    store.presets[k] = v;
+                    added++;
+                }
+            });
 
             saveStore();
             renderInlinePanel();
+            updatePersonaControlButton();
             renderModal();
-            notify('success', `导入合并成功（共写入 ${added} 项记录）`);
+            notify('success', `导入合并成功（共写入 ${added} 个方案）`);
         } catch (err) {
             notify('error', `JSON 导入失败：${err.message}`);
         }
@@ -2013,7 +1627,7 @@ function importStoreJson() {
 }
 
 async function importEntriesFromNativeWorldBook() {
-    if (!modalState.draftBundle || !modalState.importWorldBookName) return;
+    if (!modalState.draftPreset || !modalState.importWorldBookName) return;
     const wi = await ensureWorldInfoModule();
     const ctx = getSTContext();
     const loadWI = wi?.loadWorldInfo || ctx?.loadWorldInfo;
@@ -2029,9 +1643,9 @@ async function importEntriesFromNativeWorldBook() {
             notify('info', `世界书「${modalState.importWorldBookName}」中没有可导入的条目。`);
             return;
         }
-        modalState.draftBundle.entries = [...(modalState.draftBundle.entries || []), ...imported];
+        modalState.draftPreset.entries = [...(modalState.draftPreset.entries || []), ...imported];
         renderModal();
-        notify('success', `已从「${modalState.importWorldBookName}」导入 ${imported.length} 条世界书条目（记得点击保存条目集）`);
+        notify('success', `已从「${modalState.importWorldBookName}」导入 ${imported.length} 条世界书条目`);
     } catch (err) {
         notify('error', `读取世界书失败：${err.message}`);
     }
@@ -2049,26 +1663,14 @@ async function onModalClick(e) {
     const store = getStore();
     const current = getCurrentPersonaInfo();
 
-    // 标签切换
-    const tab = btn.dataset.pwbTab;
-    if (tab) {
-        modalState.tab = tab;
-        modalState.batchMode = false;
+    const scope = btn.dataset.pwbScope;
+    if (scope) {
+        modalState.scope = scope;
         modalState.selectedIds = new Set();
-        modalState.editingPresetId = null;
-        modalState.editingBaseId = null;
-        modalState.editingBundleId = null;
-        modalState.draftPreset = null;
-        modalState.draftBase = null;
-        modalState.draftBundle = null;
-        if (tab === 'bundles') {
-            await refreshAvailableWorldBooks();
-        }
         renderModal();
         return;
     }
 
-    // 通用弹窗动作
     const action = btn.dataset.pwbModal;
     if (action) {
         if (action === 'close') return closeModal();
@@ -2084,7 +1686,8 @@ async function onModalClick(e) {
             return renderModal();
         }
         if (action === 'select-all') {
-            modalState.selectedIds = new Set(getVisibleIdsInCurrentTab());
+            const visible = getPresetsForScope(store, current, modalState.scope);
+            modalState.selectedIds = new Set(visible.map(p => p.id));
             return renderModal();
         }
         if (action === 'select-none') {
@@ -2093,30 +1696,25 @@ async function onModalClick(e) {
         }
         if (action === 'cancel-edit') {
             modalState.editingPresetId = null;
-            modalState.editingBaseId = null;
-            modalState.editingBundleId = null;
             modalState.draftPreset = null;
-            modalState.draftBase = null;
-            modalState.draftBundle = null;
             return renderModal();
         }
-        if (action === 'quick-capture-full') {
-            return quickCreateFromCurrent('full');
+        if (action === 'new-preset') {
+            modalState.editingPresetId = null;
+            modalState.draftPreset = createDraftPresetFromCurrent();
+            await refreshAvailableWorldBooks();
+            return renderModal();
         }
-        if (action === 'clear-active-specials') {
-            const active = getActivePresetForCurrentPersona();
-            if (!active) return;
-            active.specialOverrides = {};
-            active.updatedAt = Date.now();
-            saveStore();
-            const bundle = store.loreBundles[active.loreBundleId];
-            await syncWorldBookForPreset(active, bundle);
-            renderInlinePanel();
-            updatePersonaControlButton();
-            renderModal();
-            notifyPersonaUpdated();
-            notify('info', '已关闭当前方案的全部特殊条目并同步');
-            return;
+        if (action === 'fill-from-native' && modalState.draftPreset) {
+            modalState.draftPreset.baseContent = getCurrentPersonaInfo().description || '';
+            return renderModal();
+        }
+        if (action === 'add-entry' && modalState.draftPreset) {
+            modalState.draftPreset.entries = modalState.draftPreset.entries || [];
+            modalState.draftPreset.entries.push(
+                createDefaultEntry({ comment: `人设条目 ${modalState.draftPreset.entries.length + 1}` })
+            );
+            return renderModal();
         }
         if (action === 'refresh-native-wbs') {
             await refreshAvailableWorldBooks();
@@ -2125,168 +1723,61 @@ async function onModalClick(e) {
         if (action === 'import-from-native-wb') {
             return await importEntriesFromNativeWorldBook();
         }
-        if (action === 'new-preset') {
-            modalState.editingPresetId = null;
-            modalState.draftPreset = {
-                id: uid('preset'),
-                roleName: modalState.roleFilter !== '__ALL__' ? modalState.roleFilter : current.roleName,
-                name: '',
-                note: '',
-                baseProfileId: '',
-                loreBundleId: '',
-                specialOverrides: {},
-                boundPersonaKey: current.personaKey,
-                updatedAt: Date.now(),
-            };
-            return renderModal();
-        }
-        if (action === 'save-preset' || action === 'save-and-apply-preset') {
+        if ((action === 'save-only' || action === 'save-and-apply') && modalState.draftPreset) {
             const dp = modalState.draftPreset;
-            if (!dp) return;
+            dp.personaKey = dp.personaKey || current.personaKey;
             dp.roleName = (dp.roleName || current.roleName || '未命名人设').trim();
-            dp.name = (dp.name || `${dp.roleName} - 未命名方案`).trim();
+            dp.name = (dp.name || `${dp.roleName} · 方案`).trim();
+            dp.entries = (dp.entries || []).map(e => normalizeEntry(e));
             dp.specialOverrides = dp.specialOverrides || {};
             dp.updatedAt = Date.now();
+
             store.presets[dp.id] = cloneData(dp);
             saveStore();
             const savedId = dp.id;
+            const active = getActivePresetForCurrentPersona();
+
             modalState.editingPresetId = null;
             modalState.draftPreset = null;
             renderInlinePanel();
+            updatePersonaControlButton();
             renderModal();
-            if (action === 'save-and-apply-preset') {
+
+            if (action === 'save-and-apply') {
                 await applyPreset(savedId);
+            } else if (active && active.id === savedId) {
+                await applyPreset(savedId, { silent: true });
+                notify('success', `已保存并自动同步当前生效方案「${dp.name}」`);
             } else {
                 notify('success', `已保存方案「${dp.name}」`);
             }
             return;
         }
-        if (action === 'new-base') {
-            modalState.editingBaseId = null;
-            modalState.draftBase = {
-                id: uid('base'),
-                roleName: modalState.roleFilter !== '__ALL__' ? modalState.roleFilter : current.roleName,
-                title: '',
-                content: current.description || '',
-                updatedAt: Date.now(),
-            };
-            return renderModal();
-        }
-        if (action === 'fill-base-from-native' && modalState.draftBase) {
-            modalState.draftBase.content = getCurrentPersonaInfo().description || '';
-            return renderModal();
-        }
-        if (action === 'save-base' && modalState.draftBase) {
-            const db = modalState.draftBase;
-            db.roleName = (db.roleName || current.roleName || '未命名人设').trim();
-            db.title = (db.title || `${db.roleName} - 常驻版`).trim();
-            db.updatedAt = Date.now();
-            store.baseProfiles[db.id] = cloneData(db);
-            saveStore();
-            modalState.editingBaseId = null;
-            modalState.draftBase = null;
-            renderInlinePanel();
-            renderModal();
-            notify('success', `已保存常驻词条「${db.title}」`);
-            return;
-        }
-        if (action === 'new-bundle') {
-            modalState.editingBundleId = null;
-            modalState.draftBundle = {
-                id: uid('bundle'),
-                roleName: modalState.roleFilter !== '__ALL__' ? modalState.roleFilter : current.roleName,
-                title: '',
-                entries: [createDefaultEntry({ comment: '过去经历 / 隐藏设定 1' })],
-                updatedAt: Date.now(),
-            };
-            await refreshAvailableWorldBooks();
-            return renderModal();
-        }
-        if (action === 'add-bundle-entry' && modalState.draftBundle) {
-            modalState.draftBundle.entries = modalState.draftBundle.entries || [];
-            modalState.draftBundle.entries.push(
-                createDefaultEntry({ comment: `人设条目 ${modalState.draftBundle.entries.length + 1}` })
-            );
-            return renderModal();
-        }
-        if (action === 'save-bundle' && modalState.draftBundle) {
-            const dl = modalState.draftBundle;
-            dl.roleName = (dl.roleName || current.roleName || '未命名人设').trim();
-            dl.title = (dl.title || `${dl.roleName} - 世界书线`).trim();
-            dl.entries = (dl.entries || []).map(e => normalizeEntry(e));
-            dl.updatedAt = Date.now();
-            store.loreBundles[dl.id] = cloneData(dl);
-            saveStore();
-
+        if (action === 'clear-active-specials') {
             const active = getActivePresetForCurrentPersona();
-            const savedId = dl.id;
-            modalState.editingBundleId = null;
-            modalState.draftBundle = null;
-            if (active && active.loreBundleId === savedId) {
-                await syncWorldBookForPreset(active, store.loreBundles[savedId]);
-                notifyPersonaUpdated();
-                notify('success', `已保存条目集「${dl.title}」并自动同步到当前生效的世界书`);
-            } else {
-                notify('success', `已保存世界书条目集「${dl.title}」`);
-            }
+            if (!active) return;
+            active.specialOverrides = {};
+            active.updatedAt = Date.now();
+            saveStore();
+            await syncWorldBookForPreset(active);
             renderInlinePanel();
             updatePersonaControlButton();
             renderModal();
+            notifyPersonaUpdated();
+            notify('info', '已关闭当前方案的全部特殊条目并同步');
             return;
         }
-        if (action === 'batch-delete-presets-only' || action === 'batch-delete-presets-clean') {
+        if (action === 'batch-delete') {
             const ids = Array.from(modalState.selectedIds);
             if (!ids.length) return;
-            const clean = action === 'batch-delete-presets-clean';
-            const ok = window.confirm(
-                clean
-                    ? `确认删除选中的 ${ids.length} 个方案，并清理不再被任何其他方案引用的常驻词条与世界书条目集吗？`
-                    : `确认仅删除选中的 ${ids.length} 个方案吗？（关联的常驻词条与世界书条目集将保留在库中）`
-            );
+            const ok = window.confirm(`确认删除选中的 ${ids.length} 个方案吗？`);
             if (!ok) return;
             modalState.selectedIds = new Set();
-            deletePresets(ids, clean);
-            return;
-        }
-        if (action === 'batch-delete-bases') {
-            const ids = Array.from(modalState.selectedIds);
-            if (!ids.length) return;
-            const ok = window.confirm(`确认批量删除选中的 ${ids.length} 条常驻词条吗？引用它们的方案将解除常驻绑定。`);
-            if (!ok) return;
-            ids.forEach(id => {
-                delete store.baseProfiles[id];
-                Object.values(store.presets).forEach(p => {
-                    if (p.baseProfileId === id) p.baseProfileId = '';
-                });
-            });
-            modalState.selectedIds = new Set();
-            saveStore();
-            renderInlinePanel();
-            renderModal();
-            notify('success', `已删除 ${ids.length} 条常驻词条`);
-            return;
-        }
-        if (action === 'batch-delete-bundles') {
-            const ids = Array.from(modalState.selectedIds);
-            if (!ids.length) return;
-            const ok = window.confirm(`确认批量删除选中的 ${ids.length} 个世界书条目集吗？引用它们的方案将解除世界书绑定。`);
-            if (!ok) return;
-            ids.forEach(id => {
-                delete store.loreBundles[id];
-                Object.values(store.presets).forEach(p => {
-                    if (p.loreBundleId === id) p.loreBundleId = '';
-                });
-            });
-            modalState.selectedIds = new Set();
-            saveStore();
-            renderInlinePanel();
-            renderModal();
-            notify('success', `已删除 ${ids.length} 个世界书条目集`);
+            deletePresets(ids);
             return;
         }
     }
 
-    // 方案卡片动作
     if (btn.dataset.pwbPresetApply) {
         return await applyPreset(btn.dataset.pwbPresetApply);
     }
@@ -2295,6 +1786,7 @@ async function onModalClick(e) {
         if (store.presets[id]) {
             modalState.editingPresetId = id;
             modalState.draftPreset = cloneData(store.presets[id]);
+            await refreshAvailableWorldBooks();
             renderModal();
         }
         return;
@@ -2306,11 +1798,29 @@ async function onModalClick(e) {
             copy.id = uid('preset');
             copy.name = `${src.name} (副本)`;
             copy.updatedAt = Date.now();
-            store.presets[copy.id] = copy;
-            saveStore();
-            renderInlinePanel();
+            modalState.editingPresetId = null;
+            modalState.draftPreset = copy;
+            await refreshAvailableWorldBooks();
             renderModal();
-            notify('success', `已复制方案「${copy.name}」`);
+            notify('info', '已复制方案内容，可直接微调常驻或世界书条目后保存为新版本。');
+        }
+        return;
+    }
+    if (btn.dataset.pwbPresetCloneHere) {
+        const src = store.presets[btn.dataset.pwbPresetCloneHere];
+        if (src) {
+            const copy = cloneData(src);
+            copy.id = uid('preset');
+            copy.personaKey = current.personaKey;
+            copy.roleName = current.roleName;
+            copy.name = `${src.name} (${current.roleName})`;
+            copy.updatedAt = Date.now();
+            modalState.scope = 'current';
+            modalState.editingPresetId = null;
+            modalState.draftPreset = copy;
+            await refreshAvailableWorldBooks();
+            renderModal();
+            notify('info', `已复制到当前人设「${current.roleName}」，确认后保存即可使用。`);
         }
         return;
     }
@@ -2318,119 +1828,35 @@ async function onModalClick(e) {
         const id = btn.dataset.pwbPresetDel;
         const p = store.presets[id];
         if (!p) return;
-        const ok = window.confirm(`确认删除方案「${p.name}」吗？（不会删除共享的常驻词条和世界书条目集，如需一并清理请使用批量管理）`);
-        if (ok) deletePresets([id], false);
+        const ok = window.confirm(`确认删除方案「${p.name}」吗？`);
+        if (ok) deletePresets([id]);
         return;
     }
 
-    // 常驻词条卡片动作
-    if (btn.dataset.pwbBaseEdit) {
-        const id = btn.dataset.pwbBaseEdit;
-        if (store.baseProfiles[id]) {
-            modalState.editingBaseId = id;
-            modalState.draftBase = cloneData(store.baseProfiles[id]);
-            renderModal();
-        }
-        return;
-    }
-    if (btn.dataset.pwbBaseDup) {
-        const src = store.baseProfiles[btn.dataset.pwbBaseDup];
-        if (src) {
-            const copy = cloneData(src);
-            copy.id = uid('base');
-            copy.title = `${src.title} (副本)`;
-            copy.updatedAt = Date.now();
-            store.baseProfiles[copy.id] = copy;
-            saveStore();
-            renderModal();
-        }
-        return;
-    }
-    if (btn.dataset.pwbBaseDel) {
-        const id = btn.dataset.pwbBaseDel;
-        const refs = countBaseReferences(id);
-        const ok = window.confirm(
-            refs.length
-                ? `该常驻词条正被 ${refs.length} 个方案引用，确认删除并解除引用吗？`
-                : '确认删除该常驻词条吗？'
-        );
-        if (ok) {
-            delete store.baseProfiles[id];
-            refs.forEach(p => (p.baseProfileId = ''));
-            saveStore();
-            renderInlinePanel();
-            renderModal();
-        }
-        return;
-    }
-
-    // 世界书条目集卡片动作
-    if (btn.dataset.pwbBundleEdit) {
-        const id = btn.dataset.pwbBundleEdit;
-        if (store.loreBundles[id]) {
-            modalState.editingBundleId = id;
-            modalState.draftBundle = cloneData(store.loreBundles[id]);
-            await refreshAvailableWorldBooks();
-            renderModal();
-        }
-        return;
-    }
-    if (btn.dataset.pwbBundleDup) {
-        const src = store.loreBundles[btn.dataset.pwbBundleDup];
-        if (src) {
-            const copy = cloneData(src);
-            copy.id = uid('bundle');
-            copy.title = `${src.title} (副本)`;
-            copy.updatedAt = Date.now();
-            store.loreBundles[copy.id] = copy;
-            saveStore();
-            renderModal();
-        }
-        return;
-    }
-    if (btn.dataset.pwbBundleDel) {
-        const id = btn.dataset.pwbBundleDel;
-        const refs = countBundleReferences(id);
-        const ok = window.confirm(
-            refs.length
-                ? `该世界书条目集正被 ${refs.length} 个方案引用，确认删除并解除引用吗？`
-                : '确认删除该世界书条目集吗？'
-        );
-        if (ok) {
-            delete store.loreBundles[id];
-            refs.forEach(p => (p.loreBundleId = ''));
-            saveStore();
-            renderInlinePanel();
-            renderModal();
-        }
-        return;
-    }
-
-    // 条目集内部单条世界书条目操作
-    if (btn.dataset.pwbEntryToggleConst !== undefined && modalState.draftBundle) {
+    if (btn.dataset.pwbEntryToggleConst !== undefined && modalState.draftPreset) {
         const idx = Number(btn.dataset.pwbEntryToggleConst);
-        const entry = modalState.draftBundle.entries[idx];
+        const entry = modalState.draftPreset.entries[idx];
         if (entry) {
             entry.constant = !entry.constant;
             renderModal();
         }
         return;
     }
-    if (btn.dataset.pwbEntryDup !== undefined && modalState.draftBundle) {
+    if (btn.dataset.pwbEntryDup !== undefined && modalState.draftPreset) {
         const idx = Number(btn.dataset.pwbEntryDup);
-        const entry = modalState.draftBundle.entries[idx];
+        const entry = modalState.draftPreset.entries[idx];
         if (entry) {
             const copy = cloneData(entry);
             copy.id = uid('entry');
             copy.comment = `${entry.comment || '条目'} (副本)`;
-            modalState.draftBundle.entries.splice(idx + 1, 0, copy);
+            modalState.draftPreset.entries.splice(idx + 1, 0, copy);
             renderModal();
         }
         return;
     }
-    if (btn.dataset.pwbEntryDel !== undefined && modalState.draftBundle) {
+    if (btn.dataset.pwbEntryDel !== undefined && modalState.draftPreset) {
         const idx = Number(btn.dataset.pwbEntryDel);
-        modalState.draftBundle.entries.splice(idx, 1);
+        modalState.draftPreset.entries.splice(idx, 1);
         renderModal();
         return;
     }
@@ -2447,7 +1873,7 @@ async function onModalChange(e) {
         if (key === 'preferNativePersonaLorebook') {
             const active = getActivePresetForCurrentPersona();
             if (active) {
-                await syncWorldBookForPreset(active, store.loreBundles[active.loreBundleId]);
+                await syncWorldBookForPreset(active);
                 notify('info', '已按新槽位模式重新同步当前人设世界书');
             }
         }
@@ -2463,12 +1889,6 @@ async function onModalChange(e) {
         renderModal();
         return;
     }
-    if (el.dataset.pwbFilter === 'role') {
-        modalState.roleFilter = el.value;
-        modalState.selectedIds = new Set();
-        renderModal();
-        return;
-    }
     if (el.dataset.pwbBatchId) {
         const id = el.dataset.pwbBatchId;
         if (el.checked) modalState.selectedIds.add(id);
@@ -2476,13 +1896,9 @@ async function onModalChange(e) {
         renderModal();
         return;
     }
-    if (el.dataset.pwbDraftPreset && modalState.draftPreset) {
-        modalState.draftPreset[el.dataset.pwbDraftPreset] = el.value;
-        return;
-    }
-    if (el.dataset.pwbEntryField && modalState.draftBundle) {
+    if (el.dataset.pwbEntryField && modalState.draftPreset) {
         const idx = Number(el.dataset.idx);
-        const entry = modalState.draftBundle.entries[idx];
+        const entry = modalState.draftPreset.entries[idx];
         if (!entry) return;
         const field = el.dataset.pwbEntryField;
         if (field === 'enabled') {
@@ -2515,32 +1931,13 @@ function onModalInput(e) {
         }
         return;
     }
-    if (el.dataset.pwbFilter === 'special-search') {
-        modalState.specialSearch = el.value;
-        const pos = el.selectionStart;
-        renderModal();
-        const nextInput = document.querySelector(`#${MODAL_BACKDROP_ID} [data-pwb-filter="special-search"]`);
-        if (nextInput) {
-            nextInput.focus();
-            if (typeof pos === 'number') nextInput.setSelectionRange(pos, pos);
-        }
+    if (el.dataset.pwbDraft && modalState.draftPreset) {
+        modalState.draftPreset[el.dataset.pwbDraft] = el.value;
         return;
     }
-    if (el.dataset.pwbDraftPreset && modalState.draftPreset) {
-        modalState.draftPreset[el.dataset.pwbDraftPreset] = el.value;
-        return;
-    }
-    if (el.dataset.pwbDraftBase && modalState.draftBase) {
-        modalState.draftBase[el.dataset.pwbDraftBase] = el.value;
-        return;
-    }
-    if (el.dataset.pwbDraftBundle && modalState.draftBundle) {
-        modalState.draftBundle[el.dataset.pwbDraftBundle] = el.value;
-        return;
-    }
-    if (el.dataset.pwbEntryField && modalState.draftBundle) {
+    if (el.dataset.pwbEntryField && modalState.draftPreset) {
         const idx = Number(el.dataset.idx);
-        const entry = modalState.draftBundle.entries[idx];
+        const entry = modalState.draftPreset.entries[idx];
         if (!entry) return;
         const field = el.dataset.pwbEntryField;
         if (field === 'key' || field === 'keysecondary') {
@@ -2559,41 +1956,30 @@ function mountInlinePanel() {
     if (typeof document === 'undefined') return false;
     if (document.querySelector(`#${INLINE_PANEL_ID}`)) return true;
 
-    const descEl = document.querySelector('#persona_description');
-    const personaBlock = document.querySelector('#persona-management-block');
-    const host = descEl?.parentElement || personaBlock;
-    if (!host) return false;
+    const personaDrawer = document.querySelector('#PersonaManagement');
+    const descEl = document.querySelector('#PersonaManagement #persona_description') || document.querySelector('#persona_description');
+    if (!descEl || !descEl.parentElement) return false;
+    // 确保只挂在原生人设抽屉内部，绝不漏到聊天页
+    if (personaDrawer && !personaDrawer.contains(descEl)) return false;
 
     const panel = document.createElement('div');
     panel.id = INLINE_PANEL_ID;
     panel.className = 'pwb-root';
-
-    if (descEl && descEl.parentElement) {
-        descEl.insertAdjacentElement('afterend', panel);
-    } else {
-        host.appendChild(panel);
-    }
+    descEl.insertAdjacentElement('afterend', panel);
 
     panel.addEventListener('click', async e => {
         const btn = e.target.closest('button');
         if (!btn) return;
         const action = btn.dataset.pwbAction;
         if (action === 'open-manager') {
-            await openModal('presets');
-        } else if (action === 'open-bundles') {
-            const active = getActivePresetForCurrentPersona();
-            await openModal('bundles', active?.loreBundleId ? { editBundleId: active.loreBundleId } : {});
+            await openModal({ fromPersonaDrawer: true });
+        } else if (action === 'open-new') {
+            await openModal({ fromPersonaDrawer: true, createNew: true });
         } else if (action === 'apply-selected') {
             const sel = document.querySelector('#pwb-quick-preset-select');
             if (sel && sel.value) {
                 await applyPreset(sel.value);
             }
-        } else if (action === 'quick-new-full') {
-            quickCreateFromCurrent('full');
-        } else if (action === 'quick-new-base') {
-            quickCreateFromCurrent('new-base-reuse-bundle');
-        } else if (action === 'quick-new-bundle') {
-            quickCreateFromCurrent('reuse-base-new-bundle');
         }
     });
 
@@ -2618,7 +2004,7 @@ function mountMagicWandEntry() {
     item.id = WAND_ENTRY_ID;
     item.className = 'list-group-item flex-container flexGap5 interactable';
     item.tabIndex = 0;
-    item.title = '快速切换与管理 User 人设世界书方案';
+    item.title = '快速切换与管理当前 User 人设的世界书方案';
     item.innerHTML = `
         <div class="fa-fw fa-solid fa-book-bookmark extensionsMenuExtensionButton"></div>
         <span>人设世界书方案</span>
@@ -2627,7 +2013,7 @@ function mountMagicWandEntry() {
     const triggerOpen = e => {
         e.preventDefault();
         e.stopPropagation();
-        openModal('presets');
+        openModal({ fromPersonaDrawer: false });
         try {
             if (menu.style.display !== 'none') {
                 document.getElementById('extensionsMenuButton')?.click();
@@ -2662,13 +2048,15 @@ function registerSlashCommands() {
                 callback: async (_args, value) => {
                     const targetName = String(value || '').trim();
                     if (!targetName) {
-                        await openModal('presets');
+                        await openModal({ fromPersonaDrawer: false });
                         return '';
                     }
                     const store = getStore();
-                    const found = Object.values(store.presets).find(
-                        p => p.name.toLowerCase() === targetName.toLowerCase()
-                    );
+                    const current = getCurrentPersonaInfo();
+                    const myPresets = getPresetsForScope(store, current, 'current');
+                    const found =
+                        myPresets.find(p => p.name.toLowerCase() === targetName.toLowerCase()) ||
+                        Object.values(store.presets).find(p => p.name.toLowerCase() === targetName.toLowerCase());
                     if (!found) {
                         notify('warning', `未找到名为「${targetName}」的人设方案`);
                         return '';
@@ -2676,7 +2064,7 @@ function registerSlashCommands() {
                     await applyPreset(found.id);
                     return `已切换人设方案：${found.name}`;
                 },
-                helpString: '打开人设世界书方案管理弹窗；传入方案名可直接一键整套切换（例如 /pwb 阶段一）',
+                helpString: '打开当前人设的世界书方案管理弹窗；传入方案名可直接切换（例如 /pwb 日常版）',
                 returns: '切换结果',
             })
         );
@@ -2698,6 +2086,7 @@ function initExtension() {
     getStore();
     ensurePersonasModule().then(() => {
         renderInlinePanel();
+        updatePersonaControlButton();
     });
     registerSlashCommands();
 
@@ -2718,7 +2107,6 @@ function initExtension() {
         mountObserver.observe(document.body, { childList: true, subtree: true });
     }
 
-    // 温和重试，兼容伴侣或异步抽屉稍晚挂载
     retryTimers = [
         setTimeout(() => tryMountAll(), 800),
         setTimeout(() => tryMountAll(), 2500),
@@ -2738,13 +2126,18 @@ function initExtension() {
                 mountPersonaControlButton();
                 renderInlinePanel();
                 updatePersonaControlButton();
+                if (modalState.open && !modalState.draftPreset) {
+                    renderModal();
+                }
 
                 const store = getStore();
                 if (!store.settings.autoSyncOnPersonaChange || isApplyingPreset) return;
                 const current = getCurrentPersonaInfo();
-                const boundPresetId = store.activePresetByPersona[current.personaKey];
-                if (boundPresetId && store.presets[boundPresetId]) {
-                    await applyPreset(boundPresetId, { silent: true, skipDescriptionWrite: true });
+                const boundPreset = getActivePresetForPersona(store, current);
+                if (boundPreset) {
+                    await applyPreset(boundPreset.id, { silent: true, skipDescriptionWrite: true });
+                } else {
+                    await clearManagedGlobalSelection();
                 }
             });
         }
@@ -2755,24 +2148,35 @@ function initExtension() {
                 mountPersonaControlButton();
                 renderInlinePanel();
                 updatePersonaControlButton();
+                if (modalState.open && !modalState.draftPreset) {
+                    renderModal();
+                }
             });
         }
 
-        ['CHAT_CHANGED', 'SETTINGS_UPDATED'].forEach(evtKey => {
-            if (et[evtKey]) {
-                subscribeSTEvent(es, et[evtKey], () => {
-                    tryMountAll();
-                    renderInlinePanel();
-                    updatePersonaControlButton();
-                });
-            }
-        });
+        if (et.CHAT_CHANGED) {
+            subscribeSTEvent(es, et.CHAT_CHANGED, () => {
+                if (modalState.open) closeModal();
+                tryMountAll();
+                renderInlinePanel();
+                updatePersonaControlButton();
+            });
+        }
+
+        if (et.SETTINGS_UPDATED) {
+            subscribeSTEvent(es, et.SETTINGS_UPDATED, () => {
+                tryMountAll();
+                renderInlinePanel();
+                updatePersonaControlButton();
+            });
+        }
 
         const wiLoadedEvent = et.WORLDINFO_ENTRIES_LOADED || 'worldinfo_entries_loaded';
         subscribeSTEvent(es, wiLoadedEvent, payload => {
             const store = getStore();
-            const activePreset = getActivePresetForCurrentPersona();
-            filterLoadedWorldInfoPayload(payload, store, activePreset);
+            const current = getCurrentPersonaInfo();
+            const activePreset = getActivePresetForPersona(store, current);
+            filterLoadedWorldInfoPayload(payload, store, activePreset, current.roleName);
         });
     }
 
@@ -2793,7 +2197,7 @@ function initExtension() {
     };
     document.addEventListener('keydown', keydownHandler, true);
 
-    console.log('[PersonaWB] 人设世界书方案管理扩展 v2.0.0 已加载');
+    console.log('[PersonaWB] 人设世界书方案管理扩展 v3.0.0 已加载');
 }
 
 export function onExtensionDisable() {

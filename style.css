@@ -1,11 +1,17 @@
 /*
- * Persona Worldbook Manager (st-persona-worldbook v2.0.0)
+ * Persona Worldbook Manager (st-persona-worldbook v3.0.0)
  * 严格遵循 SillyTavern 原生视觉变量与 SillyTavern 伴侣 (st-mate) 防冲突规范：
  * 1. 所有样式严格限定在 .pwb-* / #pwb-* 作用域内，绝不使用无作用域全局标签或 !important
  * 2. 绝不触碰 .stm-* / #stm-* / .jd-* / #top-bar / #top-settings-holder / #sheld / #chat
  * 3. 绝不给 input[type="checkbox"] 叠加 backdrop-filter 或 transform
- * 4. 弹窗层级克制在 z-index: 4200（刚好高于打开人设馆抽屉时的原生 #top-settings-holder 4005，远低于 9999+ 与全屏预览层 20000）
+ * 4. 弹窗层级克制在 z-index: 4200（高于打开人设馆抽屉时的 4005，远低于 9999+ 与全屏预览 20000）
  */
+
+/* 原生面板关闭或砚台人设馆接管时，强制隐藏内嵌条，绝不漏到聊天页 */
+#persona-management-block.ytps-takeover #pwb-inline-panel,
+#PersonaManagement:not(.openDrawer) #pwb-inline-panel {
+    display: none;
+}
 
 .pwb-root {
     margin-top: 10px;
@@ -210,7 +216,7 @@
     margin: 0;
 }
 
-/* 弹窗容器：克制层级，绝不使用 9999+；4200 刚好高于打开人设馆抽屉时的 #top-settings-holder (4005)，显式 100dvh 防 ST html transform 高度塌陷 */
+/* 弹窗容器：克制层级，绝不使用 9999+；4200 高于打开人设馆抽屉时的 #top-settings-holder (4005)，显式 100dvh 防 ST html transform 高度塌陷 */
 #pwb-modal-backdrop.pwb-modal-backdrop {
     position: fixed;
     top: 0;
@@ -231,7 +237,7 @@
 }
 
 .pwb-modal {
-    width: min(880px, 100%);
+    width: min(820px, 100%);
     max-height: calc(100vh - 24px);
     max-height: calc(100dvh - 24px);
     display: flex;
@@ -249,45 +255,19 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    flex-wrap: wrap;
     padding: 10px 14px;
     border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
 }
 
 .pwb-modal-title {
-    font-size: 1.02em;
+    font-size: 1em;
     font-weight: 700;
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-wrap: wrap;
     min-width: 0;
-}
-
-.pwb-tabs {
-    display: flex;
-    gap: 4px;
-    padding: 8px 14px 0;
-    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
-    overflow-x: auto;
-}
-
-.pwb-tab {
-    padding: 7px 12px;
-    border: 1px solid transparent;
-    border-bottom: none;
-    border-radius: 6px 6px 0 0;
-    background: transparent;
-    color: var(--SmartThemeBodyColor, inherit);
-    cursor: pointer;
-    font-size: 0.9em;
-    opacity: 0.78;
-    white-space: nowrap;
-}
-
-.pwb-tab.pwb-tab-active {
-    opacity: 1;
-    font-weight: 600;
-    border-color: var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
-    background: rgba(128, 128, 128, 0.18);
 }
 
 .pwb-modal-body {
@@ -302,8 +282,32 @@
 .pwb-toolbar {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 6px;
     flex-wrap: wrap;
+}
+
+.pwb-scope-seg {
+    display: inline-flex;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.22));
+    border-radius: 6px;
+    overflow: hidden;
+}
+
+.pwb-scope-btn {
+    border: 0;
+    background: transparent;
+    color: var(--SmartThemeBodyColor, inherit);
+    padding: 4px 9px;
+    font-size: 0.82em;
+    cursor: pointer;
+    opacity: 0.78;
+}
+
+.pwb-scope-btn.pwb-scope-active {
+    opacity: 1;
+    font-weight: 600;
+    background: rgba(128, 128, 128, 0.24);
 }
 
 .pwb-card-list {
@@ -363,25 +367,35 @@
 }
 
 .pwb-preview-box {
-    font-size: 0.84em;
-    opacity: 0.85;
+    font-size: 0.83em;
+    opacity: 0.82;
     white-space: pre-wrap;
     word-break: break-word;
-    max-height: 76px;
+    max-height: 60px;
     overflow: hidden;
-    padding: 6px 8px;
+    padding: 5px 8px;
     border-radius: 5px;
-    background: rgba(0, 0, 0, 0.16);
+    background: rgba(0, 0, 0, 0.14);
 }
 
 .pwb-form-box {
-    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.22));
     border-radius: 8px;
-    padding: 10px;
+    padding: 12px;
     background: rgba(128, 128, 128, 0.1);
     display: flex;
     flex-direction: column;
+    gap: 10px;
+}
+
+.pwb-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 6px;
+    border-top: 1px dashed var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.18));
 }
 
 .pwb-settings-panel {
@@ -486,8 +500,9 @@
 .pwb-empty {
     text-align: center;
     padding: 20px 10px;
-    opacity: 0.72;
+    opacity: 0.78;
     font-size: 0.9em;
+    line-height: 1.5;
 }
 
 .pwb-help-text {
@@ -501,7 +516,7 @@
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
-    padding: 8px;
+    padding: 7px 8px;
     border-radius: 6px;
     border: 1px dashed var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.22));
     background: rgba(128, 128, 128, 0.08);
@@ -522,10 +537,6 @@
     .pwb-modal-header,
     .pwb-modal-body {
         padding: 10px;
-    }
-
-    .pwb-tabs {
-        padding: 6px 10px 0;
     }
 
     .pwb-grid-2,
