@@ -4,7 +4,7 @@
  * 1. 所有样式严格限定在 .pwb-* / #pwb-* 作用域内，绝不使用无作用域全局标签或 !important
  * 2. 绝不触碰 .stm-* / #stm-* / .jd-* / #top-bar / #top-settings-holder / #sheld / #chat
  * 3. 绝不给 input[type="checkbox"] 叠加 backdrop-filter 或 transform
- * 4. 弹窗层级克制在 z-index: 3200，提示条在 3250，避免遮挡伴侣及酒馆原生高层级浮层
+ * 4. 弹窗层级克制在 z-index: 4200（刚好高于打开人设馆抽屉时的原生 #top-settings-holder 4005，远低于 9999+ 与全屏预览层 20000）
  */
 
 .pwb-root {
@@ -210,7 +210,7 @@
     margin: 0;
 }
 
-/* 弹窗容器：克制层级，绝不使用 9999+；显式声明 100dvh 防止 ST 的 html transform 导致 inset:0 高度塌陷 */
+/* 弹窗容器：克制层级，绝不使用 9999+；4200 刚好高于打开人设馆抽屉时的 #top-settings-holder (4005)，显式 100dvh 防 ST html transform 高度塌陷 */
 #pwb-modal-backdrop.pwb-modal-backdrop {
     position: fixed;
     top: 0;
@@ -220,7 +220,7 @@
     height: 100vh;
     height: 100dvh;
     box-sizing: border-box;
-    z-index: 3200;
+    z-index: 4200;
     background: rgba(0, 0, 0, 0.58);
     display: flex;
     align-items: center;

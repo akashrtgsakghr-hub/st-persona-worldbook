@@ -17,6 +17,7 @@ export const BOOK_PREFIX = 'PersonaWB_';
 export const SCHEMA_VERSION = 2;
 
 const INLINE_PANEL_ID = 'pwb-inline-panel';
+const PERSONA_CONTROL_BTN_ID = 'pwb-persona-control-btn';
 const WAND_ENTRY_ID = 'pwb-wand-entry';
 const MODAL_BACKDROP_ID = 'pwb-modal-backdrop';
 
@@ -690,6 +691,82 @@ async function syncWorldBookForPreset(preset, bundle) {
     };
 }
 
+function notifyPersonaUpdated(avatarId = '') {
+    try {
+        const ctx = getSTContext();
+        const es = ctx?.eventSource;
+        const et = ctx?.eventTypes || ctx?.event_types;
+        const evtName = et?.PERSONA_UPDATED;
+        if (es && evtName && typeof es.emit === 'function') {
+            es.emit(evtName, avatarId || resolveCurrentAvatarId());
+        }
+    } catch (_err) {
+        // 忽略事件广播异常
+    }
+}
+
+function updatePersonaControlButton() {
+    if (typeof document === 'undefined') return;
+    const btn = document.getElementById(PERSONA_CONTROL_BTN_ID);
+    if (!btn) return;
+    const active = getActivePresetForCurrentPersona();
+    const isActive = Boolean(active);
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+    btn.title = isActive
+        ? `人设世界书方案（当前：${active.name}）`
+        : '人设世界书方案';
+}
+
+function mountPersonaControlButton() {
+    if (typeof document === 'undefined') return false;
+    if (document.getElementById(PERSONA_CONTROL_BTN_ID)) {
+        updatePersonaControlButton();
+        return true;
+    }
+
+    const container =
+        document.querySelector('#persona-management-block .persona_controls_buttons_block') ||
+        document.querySelector('.persona_controls_buttons_block');
+    if (!container) return false;
+
+    const btn = document.createElement('div');
+    btn.id = PERSONA_CONTROL_BTN_ID;
+    btn.className = 'menu_button fa-solid fa-book-bookmark interactable';
+    btn.setAttribute('role', 'button');
+    btn.tabIndex = 0;
+    btn.title = '人设世界书方案';
+
+    const triggerOpen = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        openModal('presets');
+    };
+    btn.addEventListener('click', triggerOpen);
+    btn.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+            triggerOpen(e);
+        }
+    });
+
+    const loreBtn = container.querySelector('#persona_lore_button');
+    if (loreBtn && loreBtn.parentElement === container) {
+        loreBtn.insertAdjacentElement('afterend', btn);
+    } else {
+        container.appendChild(btn);
+    }
+
+    updatePersonaControlButton();
+
+    // 若「砚台 · 人设馆」已先挂载且尚未收录本按钮，触发一次 PERSONA_UPDATED 让其刷新顶部第三方插件栏
+    const ytWorkspace = document.getElementById('yt-persona-native-workspace');
+    if (ytWorkspace && !ytWorkspace.querySelector(`[data-ext-key="${PERSONA_CONTROL_BTN_ID}"]`)) {
+        notifyPersonaUpdated();
+    }
+
+    return true;
+}
+
 async function applyPreset(presetId, { silent = false, skipDescriptionWrite = false } = {}) {
     if (isApplyingPreset) return;
     isApplyingPreset = true;
@@ -720,7 +797,9 @@ async function applyPreset(presetId, { silent = false, skipDescriptionWrite = fa
         saveStore();
 
         renderInlinePanel();
+        updatePersonaControlButton();
         if (modalState.open) renderModal();
+        notifyPersonaUpdated(currentPersona.avatar);
 
         if (!silent) {
             const slotLabel = wiRes?.bindingMode === 'persona-native' ? '原生人设槽位' : '全局专属槽位';
@@ -813,7 +892,9 @@ async function toggleSpecialEntryForActivePreset(entryId, nextChecked) {
     const bundle = store.loreBundles[active.loreBundleId];
     const wiRes = await syncWorldBookForPreset(active, bundle);
     renderInlinePanel();
+    updatePersonaControlButton();
     if (modalState.open) renderModal();
+    notifyPersonaUpdated();
     notify(
         'info',
         `特殊条目已${nextChecked ? '开启' : '关闭'}并同步（当前启用 ${wiRes?.enabledCount ?? 0} 条 / 拦截 ${wiRes?.blockedCount ?? 0} 条）`
@@ -1847,7 +1928,9 @@ function deletePresets(ids, cleanOrphans = false) {
 
     saveStore();
     renderInlinePanel();
+    updatePersonaControlButton();
     renderModal();
+    notifyPersonaUpdated();
     notify('success', `已删除 ${ids.length} 个方案${cleanOrphans ? `，并清理了 ${cleanedCount} 个未被引用的孤立词条/条目集` : ''}`);
 }
 
@@ -2024,7 +2107,9 @@ async function onModalClick(e) {
             const bundle = store.loreBundles[active.loreBundleId];
             await syncWorldBookForPreset(active, bundle);
             renderInlinePanel();
+            updatePersonaControlButton();
             renderModal();
+            notifyPersonaUpdated();
             notify('info', '已关闭当前方案的全部特殊条目并同步');
             return;
         }
@@ -2134,11 +2219,13 @@ async function onModalClick(e) {
             modalState.draftBundle = null;
             if (active && active.loreBundleId === savedId) {
                 await syncWorldBookForPreset(active, store.loreBundles[savedId]);
+                notifyPersonaUpdated();
                 notify('success', `已保存条目集「${dl.title}」并自动同步到当前生效的世界书`);
             } else {
                 notify('success', `已保存世界书条目集「${dl.title}」`);
             }
             renderInlinePanel();
+            updatePersonaControlButton();
             renderModal();
             return;
         }
@@ -2611,8 +2698,9 @@ function initExtension() {
 
     const tryMountAll = () => {
         const inlineReady = mountInlinePanel();
+        const controlBtnReady = mountPersonaControlButton();
         const wandReady = mountMagicWandEntry();
-        return inlineReady && wandReady;
+        return inlineReady && controlBtnReady && wandReady;
     };
 
     if (!tryMountAll() && typeof MutationObserver !== 'undefined' && document.body) {
@@ -2642,7 +2730,9 @@ function initExtension() {
                     lastKnownPersonaAvatar = newAvatar;
                 }
                 mountInlinePanel();
+                mountPersonaControlButton();
                 renderInlinePanel();
+                updatePersonaControlButton();
 
                 const store = getStore();
                 if (!store.settings.autoSyncOnPersonaChange || isApplyingPreset) return;
@@ -2654,11 +2744,21 @@ function initExtension() {
             });
         }
 
+        if (et.PERSONA_UPDATED) {
+            subscribeSTEvent(es, et.PERSONA_UPDATED, () => {
+                mountInlinePanel();
+                mountPersonaControlButton();
+                renderInlinePanel();
+                updatePersonaControlButton();
+            });
+        }
+
         ['CHAT_CHANGED', 'SETTINGS_UPDATED'].forEach(evtKey => {
             if (et[evtKey]) {
                 subscribeSTEvent(es, et[evtKey], () => {
                     tryMountAll();
                     renderInlinePanel();
+                    updatePersonaControlButton();
                 });
             }
         });
@@ -2720,6 +2820,7 @@ export function onExtensionDisable() {
             keydownHandler = null;
         }
         document.getElementById(INLINE_PANEL_ID)?.remove();
+        document.getElementById(PERSONA_CONTROL_BTN_ID)?.remove();
         document.getElementById(WAND_ENTRY_ID)?.remove();
     }
 
